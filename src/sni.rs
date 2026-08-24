@@ -6,14 +6,54 @@
 //! - Subscribes to `StatusNotifierItemRegistered` signals from all watchers.
 //! - Per-item signal tasks refresh icons on `NewIcon` / `NewStatus` / etc.
 //! - Items removed when their bus name vanishes.
+//!
+//! ## Synchronous by design — no tokio
+//!
+//! This module talks to D-Bus (the tray protocol is D-Bus-specified; there's
+//! no way around that — see the discussion that led here) but does it
+//! without pulling in a full async runtime. `zbus`'s *default* backend
+//! (`async-io`, not `tokio`) already spawns its own small self-driving
+//! background thread the moment you build a connection — confirmed straight
+//! from zbus's source (`connection/builder.rs::start_internal_executor`):
+//! zbus runs its own executor loop on a dedicated OS thread whenever it
+//! isn't handed a `tokio` runtime. Combined with the `blocking-api` feature
+//! (`zbus::blocking::Connection`, `zbus::blocking::MessageIterator`,
+//! `zbus::blocking::fdo::DBusProxy`), that means every piece of *our* code
+//! that used to be `async fn ... .await` can just be a plain blocking
+//! function on its own `std::thread` — zbus drives the actual wire protocol
+//! itself, in the background, regardless. Net effect: `tokio` + `mio` +
+//! `socket2` drop out of the dependency graph entirely, replaced by
+//! zbus's already-tiny `async-io` backend (whose one non-trivial
+//! dependency, `polling`, was already forced into the build anyway by
+//! `calloop`, which `winit`'s Wayland backend requires).
+//!
+//! Two concurrency patterns replace what tokio used to do:
+//! - **Every previously-`tokio::spawn`ed task is now `std::thread::spawn`.**
+//!   Probing dozens of bus names concurrently, watching several signal
+//!   types per tray item, retry-backoff loops — all just OS threads now.
+//!   Fine at this scale (a handful to a few dozen tray items).
+//! - **Per-call timeouts are now per-connection.** `tokio::time::timeout`
+//!   wrapped individual awaits; `zbus::blocking::connection::Builder::method_timeout`
+//!   applies one timeout to every call made on a connection instead. Two
+//!   dedicated connections (`Conns::probe`, 2s — speculative introspection
+//!   of maybe-nonexistent objects; `Conns::fetch`, 5s — confirmed property
+//!   /pixmap/menu fetches) reproduce the original's two timeout tiers. The
+//!   one real behavior difference: the original also capped a couple of
+//!   *whole sequences* of calls (e.g. "give up on this bus name after 5s
+//!   total, how ever many calls that takes") — per-connection timeouts
+//!   only cap each individual call. [`with_deadline`] restores that
+//!   aggregate cap at the two spots that had it, via a watchdog thread +
+//!   `mpsc::Receiver::recv_timeout` instead of `tokio::time::timeout`: the
+//!   work still runs to completion on its own thread even if the deadline
+//!   is missed, but the caller stops waiting and moves on.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use futures_util::StreamExt;
-use zbus::{interface, Connection};
-use zbus::connection::Builder as ConnectionBuilder;
+use zbus::blocking::connection::Builder as ConnectionBuilder;
+use zbus::blocking::Connection;
+use zbus::interface;
 use crate::gui::Config;
 
 // ============================================================================
@@ -127,7 +167,7 @@ pub enum SniAction {
 
 pub struct SniHost {
     pub items:     TrayItems,
-    pub action_tx: tokio::sync::mpsc::UnboundedSender<SniAction>,
+    pub action_tx: mpsc::Sender<SniAction>,
 }
 
 impl SniHost {
@@ -136,16 +176,11 @@ impl SniHost {
 
         let items: TrayItems = Arc::new(Mutex::new(Vec::new()));
         let items_bg = Arc::clone(&items);
-        let (action_tx, action_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (action_tx, action_rx) = mpsc::channel();
 
         thread::spawn(move || {
-            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt.block_on(async {
-                    if let Err(e) = run_watcher(items_bg, action_rx).await {
-                        eprintln!("SNI watcher: {e}");
-                    }
-                }),
-                Err(e) => eprintln!("SNI: runtime error: {e}"),
+            if let Err(e) = run_watcher(items_bg, action_rx) {
+                eprintln!("SNI watcher: {e}");
             }
         });
 
@@ -197,15 +232,28 @@ impl SniHost {
 struct Watcher {
     items:      TrayItems,
     registered: Mutex<Vec<String>>,
+    /// Blocking connections used for the background fetch thread spawned
+    /// below — separate from the `&zbus::Connection` the macro injects
+    /// (that one's only used here for the signal emission, which has to
+    /// stay on zbus's own async connection since signal emission is only
+    /// ever generated as an `async fn`, interface-macro side).
+    conns: Conns,
 }
 
 #[interface(name = "org.kde.StatusNotifierWatcher")]
 impl Watcher {
+    // Still `async fn`: interface methods are always dispatched by zbus's
+    // own internal executor (see module doc), regardless of `blocking-api`.
+    // That executor runs itself on its own background thread already, so
+    // this being `async` doesn't bring tokio (or any runtime *we* manage)
+    // back into the picture — we just don't do any actual awaiting here
+    // beyond the one cheap signal send, and hand the real work to a plain
+    // `std::thread::spawn` immediately below.
     async fn register_status_notifier_item(
         &self,
         service: String,
         #[zbus(header)]     hdr:  zbus::message::Header<'_>,
-        #[zbus(connection)] conn: &Connection,
+        #[zbus(connection)] conn: &zbus::Connection,
     ) {
         let sender = hdr.sender()
             .map(|s: &zbus::names::UniqueName| s.to_string())
@@ -227,19 +275,13 @@ impl Watcher {
             reg.push(full.clone());
         }
 
-        {
-            let conn2 = conn.clone();
-            let full2 = full.clone();
-            tokio::spawn(async move {
-                if let Ok(ctx) = zbus::object_server::SignalEmitter::new(&conn2, "/StatusNotifierWatcher") {
-                    let _ = Watcher::status_notifier_item_registered(&ctx, &full2).await;
-                }
-            });
+        if let Ok(ctx) = zbus::object_server::SignalEmitter::new(conn, "/StatusNotifierWatcher") {
+            let _ = Watcher::status_notifier_item_registered(&ctx, &full).await;
         }
 
-        let items = Arc::clone(&self.items);
-        let conn  = conn.clone();
-        tokio::spawn(async move { fetch_and_watch(&conn, &full, items).await; });
+        let items      = Arc::clone(&self.items);
+        let conns      = self.conns.clone();
+        thread::spawn(move || { fetch_and_watch(&conns, &full, items); });
     }
 
     async fn register_status_notifier_host(&self, _service: String) {}
@@ -262,45 +304,79 @@ impl Watcher {
 // Watcher startup
 // ============================================================================
 
-async fn run_watcher(
-    items:         TrayItems,
-    mut action_rx: tokio::sync::mpsc::UnboundedReceiver<SniAction>,
-) -> zbus::Result<()> {
-    let conn = Connection::session().await?;
+/// The two timeout tiers from the old `T_PROBE`/`T_FETCH` constants, now
+/// expressed as per-connection defaults instead of per-call wrapping (see
+/// module doc). `probe` is for speculative introspection of objects that
+/// may not exist; `fetch` is for confirmed property/pixmap/menu fetches
+/// (and general housekeeping calls, which aren't performance-critical
+/// enough to need the tighter budget).
+#[derive(Clone)]
+struct Conns { probe: Connection, fetch: Connection }
 
-    let watcher_conn = try_become_watcher(Arc::clone(&items)).await;
+/// Run `f` on its own thread and wait up to `dur` for it to finish.
+/// Restores the aggregate-deadline behavior `tokio::time::timeout` gave the
+/// two call sites that wrapped a *sequence* of D-Bus calls rather than one
+/// (see module doc) — the spawned thread is not killed if the deadline is
+/// missed, just no longer waited on; whatever it was doing (bounded anyway
+/// by the per-connection `method_timeout`s) finishes in the background and
+/// its result is discarded.
+fn with_deadline<T, F>(dur: Duration, f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || { let _ = tx.send(f()); });
+    rx.recv_timeout(dur).ok()
+}
+
+fn run_watcher(items: TrayItems, action_rx: mpsc::Receiver<SniAction>) -> zbus::Result<()> {
+    let conns = Conns {
+        probe: ConnectionBuilder::session()?.method_timeout(T_PROBE).build()?,
+        fetch: ConnectionBuilder::session()?.method_timeout(T_FETCH).build()?,
+    };
+
+    let watcher_conn = try_become_watcher(Arc::clone(&items), conns.clone());
     eprintln!("SNI: watcher {}", if watcher_conn.is_some() { "claimed" } else { "not claimed" });
 
     let host_name = format!("org.kde.StatusNotifierHost-{}", std::process::id());
-    let _ = conn.request_name(host_name.as_str()).await;
+    let _ = conns.fetch.request_name(host_name.as_str());
 
     if let Some(ref wc) = watcher_conn {
-        if let Ok(ctx) = zbus::object_server::SignalEmitter::new(wc, "/StatusNotifierWatcher") {
-            let _ = Watcher::status_notifier_host_registered(&ctx).await;
+        if let Ok(ctx) = zbus::object_server::SignalEmitter::new(wc.inner(), "/StatusNotifierWatcher") {
+            // Fire-and-forget, same as the original: spawn onto zbus's own
+            // portable executor (works identically on any backend) rather
+            // than blocking this thread on the send completing.
+            wc.inner().executor().spawn(
+                async move { let _ = Watcher::status_notifier_host_registered(&ctx).await; },
+                "sni-host-registered",
+            ).detach();
         }
     }
 
     // Harvest items already registered with any active watcher.
     for wname in WATCHER_NAMES {
-        for service in query_watcher_items(&conn, wname).await {
-            let c = conn.clone(); let i = Arc::clone(&items);
-            tokio::spawn(async move { probe_service(&c, &service, i).await; });
+        for service in query_watcher_items(&conns, wname) {
+            let c = conns.clone(); let i = Arc::clone(&items);
+            thread::spawn(move || { probe_service(&c, &service, i); });
         }
     }
 
     // Scan all unique bus names for SNI items not registered with any watcher.
-    if let Ok(msg) = conn.call_method(
+    if let Ok(msg) = conns.fetch.call_method(
         Some("org.freedesktop.DBus"), "/org/freedesktop/DBus",
         Some("org.freedesktop.DBus"), "ListNames", &(),
-    ).await {
+    ) {
         let all_names: Vec<String> = msg.body().deserialize().unwrap_or_default();
         for name in all_names.into_iter().filter(|n| n.starts_with(':')) {
-            let c = conn.clone(); let i = Arc::clone(&items);
-            tokio::spawn(async move { scan_one_bus_name_with_retries(&c, &name, i).await; });
+            let c = conns.clone(); let i = Arc::clone(&items);
+            thread::spawn(move || { scan_one_bus_name_with_retries(&c, &name, i); });
         }
     }
 
     // Watch StatusNotifierItemRegistered signals from all active watchers.
+    // One thread per watcher name, blocking-iterating its own match rule —
+    // replaces the old merged `futures::stream::select`.
     for wname in WATCHER_NAMES {
         let rule = match zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
@@ -312,13 +388,14 @@ async fn run_watcher(
             Some(r) => r,
             None    => continue,
         };
-        if let Ok(mut stream) = zbus::MessageStream::for_match_rule(rule, &conn, None).await {
-            let c = conn.clone(); let i = Arc::clone(&items);
-            tokio::spawn(async move {
-                while let Some(Ok(msg)) = stream.next().await {
+        if let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &conns.fetch, None) {
+            let c = conns.clone(); let i = Arc::clone(&items);
+            thread::spawn(move || {
+                for msg in iter {
+                    let Ok(msg) = msg else { continue };
                     if let Ok(service) = msg.body().deserialize::<String>() {
                         let c2 = c.clone(); let i2 = Arc::clone(&i);
-                        tokio::spawn(async move { probe_service(&c2, &service, i2).await; });
+                        thread::spawn(move || { probe_service(&c2, &service, i2); });
                     }
                 }
             });
@@ -327,18 +404,18 @@ async fn run_watcher(
 
     // Watch for bus names appearing/vanishing.
     {
-        let dbus       = zbus::fdo::DBusProxy::new(&conn).await?;
-        let mut stream = dbus.receive_name_owner_changed().await?;
-        let items_w    = Arc::clone(&items);
-        let conn_w     = conn.clone();
-        tokio::spawn(async move {
-            while let Some(sig) = stream.next().await {
+        let dbus = zbus::blocking::fdo::DBusProxy::new(&conns.fetch)?;
+        let iter = dbus.receive_name_owner_changed()?;
+        let items_w = Arc::clone(&items);
+        let conns_w = conns.clone();
+        thread::spawn(move || {
+            for sig in iter {
                 let Ok(args) = sig.args() else { continue };
                 let name = args.name().to_string();
                 if args.new_owner().is_some() {
                     if name.starts_with(':') {
-                        let c = conn_w.clone(); let i = Arc::clone(&items_w);
-                        tokio::spawn(async move { scan_one_bus_name_with_retries(&c, &name, i).await; });
+                        let c = conns_w.clone(); let i = Arc::clone(&items_w);
+                        thread::spawn(move || { scan_one_bus_name_with_retries(&c, &name, i); });
                     }
                 } else {
                     let prefix = format!("{name}/");
@@ -348,49 +425,47 @@ async fn run_watcher(
         });
     }
 
-    // Action handler.
-    let conn_act  = conn.clone();
-    let items_act = Arc::clone(&items);
-    tokio::spawn(async move {
-        while let Some(action) = action_rx.recv().await {
-            handle_action(&conn_act, action, Arc::clone(&items_act)).await;
-        }
-    });
-
-    loop { tokio::time::sleep(Duration::from_secs(60)).await; }
+    // Action handler — blocks this thread (the one `run_watcher` itself
+    // runs on) on the channel forever, which also replaces the old
+    // `loop { sleep(60s) }` keepalive: no need for a separate idle loop
+    // when the thread's natural blocking point already keeps it alive.
+    while let Ok(action) = action_rx.recv() {
+        handle_action(&conns.fetch, action, Arc::clone(&items));
+    }
+    Ok(())
 }
 
-async fn handle_action(conn: &Connection, action: SniAction, items: TrayItems) {
+fn handle_action(conn: &Connection, action: SniAction, items: TrayItems) {
     match action {
         SniAction::Activate { bus_name, obj_path } => {
             let _ = conn.call_method(
                 Some(bus_name.as_str()), obj_path.as_str(),
                 Some("org.kde.StatusNotifierItem"), "Activate", &(0i32, 0i32),
-            ).await;
+            );
         }
         SniAction::SecondaryActivate { bus_name, obj_path } => {
             let _ = conn.call_method(
                 Some(bus_name.as_str()), obj_path.as_str(),
                 Some("org.kde.StatusNotifierItem"), "SecondaryActivate", &(0i32, 0i32),
-            ).await;
+            );
         }
         SniAction::ContextMenu { bus_name, obj_path, x, y } => {
             let _ = conn.call_method(
                 Some(bus_name.as_str()), obj_path.as_str(),
                 Some("org.kde.StatusNotifierItem"), "ContextMenu", &(x, y),
-            ).await;
+            );
         }
         SniAction::Scroll { bus_name, obj_path, delta, orientation } => {
             let _ = conn.call_method(
                 Some(bus_name.as_str()), obj_path.as_str(),
                 Some("org.kde.StatusNotifierItem"), "Scroll", &(delta, orientation.as_str()),
-            ).await;
+            );
         }
         SniAction::MenuAboutToShow { bus_name, menu_path } => {
             let _ = conn.call_method(
                 Some(bus_name.as_str()), menu_path.as_str(),
                 Some("com.canonical.dbusmenu"), "AboutToShow", &(0i32,),
-            ).await;
+            );
         }
         SniAction::MenuEvent { bus_name, menu_path, item_id } => {
             let ts = std::time::SystemTime::now()
@@ -401,14 +476,14 @@ async fn handle_action(conn: &Connection, action: SniAction, items: TrayItems) {
                 Some(bus_name.as_str()), menu_path.as_str(),
                 Some("com.canonical.dbusmenu"), "Event",
                 &(item_id, "clicked", &data, ts),
-            ).await;
+            );
         }
         SniAction::FetchMenu { bus_name, menu_path, service_id }
         | SniAction::RefreshMenu { bus_name, menu_path, service_id } => {
             let items2 = Arc::clone(&items);
             let conn2  = conn.clone();
-            tokio::spawn(async move {
-                fetch_menu_internal(&conn2, &bus_name, &menu_path, &service_id, items2).await;
+            thread::spawn(move || {
+                fetch_menu_internal(&conn2, &bus_name, &menu_path, &service_id, items2);
             });
         }
     }
@@ -418,31 +493,28 @@ async fn handle_action(conn: &Connection, action: SniAction, items: TrayItems) {
 // Watcher helpers
 // ============================================================================
 
-async fn try_become_watcher(items: TrayItems) -> Option<Connection> {
-    let watcher = Watcher { items, registered: Mutex::new(Vec::new()) };
-    match tokio::time::timeout(T_FETCH, async {
-        ConnectionBuilder::session()?
-            .name("org.kde.StatusNotifierWatcher")?
-            .serve_at("/StatusNotifierWatcher", watcher)?
-            .build().await
-    }).await {
-        Ok(Ok(conn)) => {
-            let _ = conn.request_name("org.freedesktop.StatusNotifierWatcher").await;
-            Some(conn)
-        }
-        _ => None,
-    }
+/// Building + claiming the watcher name can hang (e.g. a defunct owner
+/// still holding it); `with_deadline` restores the original's "give up
+/// after T_FETCH" guarantee around the whole build sequence, not just one
+/// call within it.
+fn try_become_watcher(items: TrayItems, conns: Conns) -> Option<Connection> {
+    with_deadline(T_FETCH, move || {
+        let watcher = Watcher { items, registered: Mutex::new(Vec::new()), conns };
+        let conn = ConnectionBuilder::session().ok()?
+            .name("org.kde.StatusNotifierWatcher").ok()?
+            .serve_at("/StatusNotifierWatcher", watcher).ok()?
+            .build().ok()?;
+        let _ = conn.request_name("org.freedesktop.StatusNotifierWatcher");
+        Some(conn)
+    }).flatten()
 }
 
-async fn query_watcher_items(conn: &Connection, watcher_name: &str) -> Vec<String> {
-    let msg = match tokio::time::timeout(
-        Duration::from_secs(3),
-        conn.call_method(
-            Some(watcher_name), "/StatusNotifierWatcher",
-            Some("org.freedesktop.DBus.Properties"), "Get",
-            &("org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems"),
-        ),
-    ).await { Ok(Ok(m)) => m, _ => return Vec::new() };
+fn query_watcher_items(conns: &Conns, watcher_name: &str) -> Vec<String> {
+    let msg = match conns.fetch.call_method(
+        Some(watcher_name), "/StatusNotifierWatcher",
+        Some("org.freedesktop.DBus.Properties"), "Get",
+        &("org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems"),
+    ) { Ok(m) => m, Err(_) => return Vec::new() };
 
     use zbus::zvariant::Value;
     let outer: zbus::zvariant::OwnedValue = match msg.body().deserialize() {
@@ -498,55 +570,56 @@ fn xml_child_names(xml: &str) -> Vec<String> {
 
 /// Returns Ok(Some(xml)) on success, Ok(None) when Introspectable is absent
 /// (caller should proceed), Err(()) on timeout / unknown object (caller should abort).
-async fn try_introspect(conn: &Connection, bus: &str, path: &str) -> Result<Option<String>, ()> {
-    match tokio::time::timeout(T_PROBE, conn.call_method(
+/// Runs on `conns.probe` — this is exactly the speculative "does this even
+/// exist" call the tighter timeout tier exists for.
+fn try_introspect(conns: &Conns, bus: &str, path: &str) -> Result<Option<String>, ()> {
+    match conns.probe.call_method(
         Some(bus), path, Some("org.freedesktop.DBus.Introspectable"), "Introspect", &(),
-    )).await {
-        Err(_)                                   => Err(()),
-        Ok(Err(e)) if err_is_unknown_object(&e) => Err(()),
-        Ok(Err(_))                               => Ok(None),
-        Ok(Ok(msg)) => Ok(msg.body().deserialize::<String>().ok().filter(|s| !s.is_empty())),
+    ) {
+        Err(e) if err_is_unknown_object(&e) => Err(()),
+        Err(_)      => Ok(None),
+        Ok(msg)     => Ok(msg.body().deserialize::<String>().ok().filter(|s| !s.is_empty())),
     }
 }
 
 /// Introspect and return XML, or None on any error/absence.
-async fn introspect_xml(conn: &Connection, bus: &str, path: &str) -> Option<String> {
-    try_introspect(conn, bus, path).await.ok().flatten()
+fn introspect_xml(conns: &Conns, bus: &str, path: &str) -> Option<String> {
+    try_introspect(conns, bus, path).ok().flatten()
 }
 
-async fn scan_one_bus_name(conn: &Connection, bus_name: &str, items: TrayItems) {
+fn scan_one_bus_name(conns: &Conns, bus_name: &str, items: TrayItems) {
     let mut found_any = false;
 
     // Pass 1: Ayatana / libappindicator.
-    if let Some(xml) = introspect_xml(conn, bus_name, "/org/ayatana/NotificationItem").await {
+    if let Some(xml) = introspect_xml(conns, bus_name, "/org/ayatana/NotificationItem") {
         if xml_has_sni_interface(&xml) {
             let svc = format!("{bus_name}/org/ayatana/NotificationItem");
-            if fetch_and_watch(conn, &svc, Arc::clone(&items)).await { found_any = true; }
+            if fetch_and_watch(conns, &svc, Arc::clone(&items)) { found_any = true; }
         }
         for child in xml_child_names(&xml) {
             let svc = format!("{bus_name}/org/ayatana/NotificationItem/{child}");
-            if fetch_and_watch(conn, &svc, Arc::clone(&items)).await { found_any = true; }
+            if fetch_and_watch(conns, &svc, Arc::clone(&items)) { found_any = true; }
         }
     }
 
     // Pass 2: well-known SNI paths.
     for path in SNI_PATHS {
-        let should_probe = match try_introspect(conn, bus_name, path).await {
+        let should_probe = match try_introspect(conns, bus_name, path) {
             Err(())       => false,
             Ok(None)      => true,
             Ok(Some(xml)) => xml.is_empty() || xml_has_sni_interface(&xml) || xml_has_properties_interface(&xml),
         };
         if should_probe {
             let svc = format!("{bus_name}{path}");
-            if fetch_and_watch(conn, &svc, Arc::clone(&items)).await { found_any = true; }
+            if fetch_and_watch(conns, &svc, Arc::clone(&items)) { found_any = true; }
         }
     }
 
     // Pass 3: deep introspect fallback.
     if !found_any {
-        if let Some(found_path) = introspect_find_sni_path(conn, bus_name).await {
+        if let Some(found_path) = introspect_find_sni_path(conns, bus_name) {
             let svc = format!("{bus_name}{found_path}");
-            fetch_and_watch(conn, &svc, Arc::clone(&items)).await;
+            fetch_and_watch(conns, &svc, Arc::clone(&items));
         }
     }
 }
@@ -559,31 +632,31 @@ async fn scan_one_bus_name(conn: &Connection, bus_name: &str, items: TrayItems) 
 /// the connection appears, can run before the item exists and never gets reconsidered
 /// again. Re-probing shortly after catches these "late" icons; we stop as soon as the
 /// bus name has a known item so already-ready apps incur no extra delay or work.
-async fn scan_one_bus_name_with_retries(conn: &Connection, bus_name: &str, items: TrayItems) {
-    scan_one_bus_name(conn, bus_name, Arc::clone(&items)).await;
+fn scan_one_bus_name_with_retries(conns: &Conns, bus_name: &str, items: TrayItems) {
+    scan_one_bus_name(conns, bus_name, Arc::clone(&items));
     for delay_ms in [600u64, 2000] {
         if items.lock().unwrap().iter().any(|i| i.bus_name == bus_name) { return; }
-        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-        scan_one_bus_name(conn, bus_name, Arc::clone(&items)).await;
+        thread::sleep(Duration::from_millis(delay_ms));
+        scan_one_bus_name(conns, bus_name, Arc::clone(&items));
     }
 }
 
-async fn introspect_find_sni_path(conn: &Connection, bus_name: &str) -> Option<String> {
+fn introspect_find_sni_path(conns: &Conns, bus_name: &str) -> Option<String> {
     const ROOTS: &[&str] = &[
         "/StatusNotifierItem", "/org/ayatana/NotificationItem",
         "/org/kde/StatusNotifierItem", "/org", "/",
     ];
     for root in ROOTS {
-        let xml = introspect_xml(conn, bus_name, root).await?;
+        let xml = introspect_xml(conns, bus_name, root)?;
         if xml_has_sni_interface(&xml) { return Some(root.to_string()); }
 
         for child in xml_child_names(&xml) {
             let child_path = if *root == "/" { format!("/{child}") } else { format!("{root}/{child}") };
-            if let Some(cxml) = introspect_xml(conn, bus_name, &child_path).await {
+            if let Some(cxml) = introspect_xml(conns, bus_name, &child_path) {
                 if xml_has_sni_interface(&cxml) { return Some(child_path); }
                 for grandchild in xml_child_names(&cxml) {
                     let gpath = format!("{child_path}/{grandchild}");
-                    if let Some(gxml) = introspect_xml(conn, bus_name, &gpath).await {
+                    if let Some(gxml) = introspect_xml(conns, bus_name, &gpath) {
                         if xml_has_sni_interface(&gxml) { return Some(gpath); }
                     }
                 }
@@ -593,20 +666,27 @@ async fn introspect_find_sni_path(conn: &Connection, bus_name: &str) -> Option<S
     None
 }
 
-async fn probe_service(conn: &Connection, service: &str, items: TrayItems) {
+fn probe_service(conns: &Conns, service: &str, items: TrayItems) {
     let (bus_name, obj_path) = split_service(service);
     let unique = if bus_name.starts_with(':') {
         bus_name.to_string()
     } else {
-        match resolve_unique_name(conn, bus_name).await { Some(u) => u, None => return }
+        match resolve_unique_name(conns, bus_name) { Some(u) => u, None => return }
     };
     let canonical = format!("{unique}{obj_path}");
-    let ok = tokio::time::timeout(T_FETCH, fetch_and_watch(conn, &canonical, Arc::clone(&items)))
-        .await.unwrap_or(false);
+
+    // `fetch_and_watch` here can chain several individually-timed calls
+    // (introspect, GetAll with fallbacks, per-property fallback); the
+    // original capped that whole sequence at T_FETCH, not just each call
+    // within it. `with_deadline` restores that.
+    let (c, i, svc) = (conns.clone(), Arc::clone(&items), canonical);
+    let ok = with_deadline(T_FETCH, move || fetch_and_watch(&c, &svc, i)).unwrap_or(false);
+
     if !ok {
-        if let Some(p) = introspect_find_sni_path(conn, &unique).await {
+        if let Some(p) = introspect_find_sni_path(conns, &unique) {
             let found = format!("{unique}{p}");
-            let _ = tokio::time::timeout(T_FETCH, fetch_and_watch(conn, &found, Arc::clone(&items))).await;
+            let (c, i) = (conns.clone(), Arc::clone(&items));
+            let _ = with_deadline(T_FETCH, move || fetch_and_watch(&c, &found, i));
         }
     }
 }
@@ -615,83 +695,86 @@ async fn probe_service(conn: &Connection, service: &str, items: TrayItems) {
 // Icon fetching + per-item signal watcher
 // ============================================================================
 
-async fn fetch_and_watch(conn: &Connection, service: &str, items: TrayItems) -> bool {
-    if fetch_icon(conn, service, Arc::clone(&items)).await {
-        let (conn2, items2, svc) = (conn.clone(), Arc::clone(&items), service.to_string());
-        tokio::spawn(async move { watch_sni_signals(&conn2, &svc, items2).await; });
+fn fetch_and_watch(conns: &Conns, service: &str, items: TrayItems) -> bool {
+    if fetch_icon(conns, service, Arc::clone(&items)) {
+        let (c, items2, svc) = (conns.clone(), Arc::clone(&items), service.to_string());
+        thread::spawn(move || { watch_sni_signals(&c, &svc, items2); });
         true
     } else {
         false
     }
 }
 
-async fn watch_sni_signals(conn: &Connection, service: &str, items: TrayItems) {
-    let (bus_name, _) = split_service(service);
-    let service_owned = service.to_string();
+/// Kind of signal a watcher thread was set up for — replaces the tagged
+/// `(u8, ...)` stream-merge from the old `futures::stream::select` version:
+/// each kind now gets its own thread blocking-iterating its own match rule,
+/// so there's no merging to do, just a per-kind reaction.
+#[derive(Clone, Copy, PartialEq)]
+enum SignalKind { Item, PropertiesChanged, MenuLayoutUpdated }
 
-    // Build a match-rule stream; returns None on error.
-    let make_stream = |iface: &'static str, member: Option<&'static str>| {
-        let conn = conn;
-        let rule = zbus::MatchRule::builder()
+fn watch_sni_signals(conns: &Conns, service: &str, items: TrayItems) {
+    let (bus_name, _) = split_service(service);
+
+    let make_rule = |iface: &'static str, member: Option<&'static str>| {
+        zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .sender(bus_name).ok()
             .and_then(|b| b.interface(iface).ok())
             .and_then(|b| match member { None => Some(b), Some(m) => b.member(m).ok() })
-            .map(|b| b.build());
-        async move {
-            let r = rule?;
-            zbus::MessageStream::for_match_rule(r, conn, None).await.ok()
-        }
+            .map(|b| b.build())
     };
 
-    let Some(sni_stream)  = make_stream("org.kde.StatusNotifierItem", None).await else { return };
-    let aya_stream        = make_stream("org.ayatana.AppIndicator", None).await;
-    let Some(prop_stream) = make_stream("org.freedesktop.DBus.Properties", Some("PropertiesChanged")).await else { return };
-    let menu_stream       = make_stream("com.canonical.dbusmenu", Some("LayoutUpdated")).await;
+    // One thread per signal source. `org.kde.StatusNotifierItem` and
+    // `org.ayatana.AppIndicator` aren't filtered to one member (several
+    // `New*` signals matter), so those two threads check the member name
+    // themselves; `PropertiesChanged`/`LayoutUpdated` are filtered at the
+    // match-rule level already, so their threads know their own kind
+    // without inspecting each message.
+    let mut spawned_any = false;
+    for (iface, member, kind) in [
+        ("org.kde.StatusNotifierItem",        None,                        SignalKind::Item),
+        ("org.ayatana.AppIndicator",          None,                        SignalKind::Item),
+        ("org.freedesktop.DBus.Properties",   Some("PropertiesChanged"),   SignalKind::PropertiesChanged),
+        ("com.canonical.dbusmenu",            Some("LayoutUpdated"),       SignalKind::MenuLayoutUpdated),
+    ] {
+        let Some(rule) = make_rule(iface, member) else { continue };
+        let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &conns.fetch, None) else { continue };
+        let (c, i, svc) = (conns.clone(), Arc::clone(&items), service.to_string());
+        thread::spawn(move || { run_signal_watcher(iter, kind, &c, &svc, i); });
+        spawned_any = true;
+    }
+    let _ = spawned_any;
+}
 
-    type MsgResult = Result<zbus::Message, zbus::Error>;
-    type Tagged<'a> = futures_util::stream::BoxStream<'a, (u8, MsgResult)>;
+fn run_signal_watcher(iter: zbus::blocking::MessageIterator, kind: SignalKind, conns: &Conns, service: &str, items: TrayItems) {
+    const ICON_MEMBERS: &[&str] = &[
+        "NewIcon", "NewOverlayIcon", "NewAttentionIcon", "NewIconThemePath",
+        "NewStatus", "NewToolTip", "NewTitle", "NewLabel", "PropertiesChanged",
+    ];
 
-    let s1: Tagged<'_> = match aya_stream {
-        Some(s) => s.map(|r| (1u8, r)).boxed(),
-        None    => futures_util::stream::empty().boxed(),
-    };
-    let s3: Tagged<'_> = match menu_stream {
-        Some(s) => s.map(|r| (3u8, r)).boxed(),
-        None    => futures_util::stream::empty().boxed(),
-    };
-    let mut merged = futures_util::stream::select(
-        futures_util::stream::select(sni_stream.map(|r| (0u8, r)).boxed(), s1),
-        futures_util::stream::select(prop_stream.map(|r| (2u8, r)).boxed(), s3),
-    );
+    for msg in iter {
+        let Ok(msg) = msg else { continue };
 
-    while let Some((source, result)) = merged.next().await {
-        let member: Option<String> = match result {
-            Err(_) => None,
-            Ok(_) if source == 2 => Some("PropertiesChanged".into()),
-            Ok(_) if source == 3 => Some("LayoutUpdated".into()),
-            Ok(m)                => m.header().member().map(|n: &zbus::names::MemberName| n.as_str().to_string()),
+        let is_icon = match kind {
+            SignalKind::PropertiesChanged => true,
+            SignalKind::MenuLayoutUpdated => false,
+            SignalKind::Item => msg.header().member()
+                .is_some_and(|m: &zbus::names::MemberName| ICON_MEMBERS.contains(&m.as_str())),
         };
+        let is_menu = kind == SignalKind::MenuLayoutUpdated;
 
-        let is_icon = matches!(member.as_deref(),
-            Some("NewIcon") | Some("NewOverlayIcon") | Some("NewAttentionIcon") |
-            Some("NewIconThemePath") | Some("NewStatus") | Some("NewToolTip") |
-            Some("NewTitle") | Some("NewLabel") | Some("PropertiesChanged")
-        );
-        let is_menu = member.as_deref() == Some("LayoutUpdated");
-
-        if is_icon { fetch_icon(conn, &service_owned, Arc::clone(&items)).await; }
+        if is_icon { fetch_icon(conns, service, Arc::clone(&items)); }
 
         if is_menu {
             let menu_info = {
                 let locked = items.lock().unwrap();
-                locked.iter().find(|i| i.id == service_owned)
+                locked.iter().find(|i| i.id == service)
                     .and_then(|i| i.menu_loaded.then(|| {
                         i.menu_path.as_ref().map(|p| (i.bus_name.clone(), p.clone()))
                     })).flatten()
             };
             if let Some((bus, path)) = menu_info {
-                fetch_menu_internal(conn, &bus, &path, &service_owned, Arc::clone(&items)).await;
+                fetch_menu_internal(&conns.fetch, &bus, &path, service, Arc::clone(&items));
             }
         }
     }
@@ -703,31 +786,34 @@ async fn watch_sni_signals(conn: &Connection, service: &str, items: TrayItems) {
 
 type PropMap = HashMap<String, zbus::zvariant::OwnedValue>;
 
-async fn resolve_unique_name(conn: &Connection, name: &str) -> Option<String> {
-    let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
-    dbus.get_name_owner(name.try_into().ok()?).await.ok().map(|n| n.to_string())
+/// Always the fast probe tier: this just asks the bus daemon itself
+/// (`org.freedesktop.DBus`) who owns a name, never the (possibly slow or
+/// unresponsive) target application.
+fn resolve_unique_name(conns: &Conns, name: &str) -> Option<String> {
+    let dbus = zbus::blocking::fdo::DBusProxy::new(&conns.probe).ok()?;
+    dbus.get_name_owner(name.try_into().ok()?).ok().map(|n| n.to_string())
 }
 
 /// Try GetAll with each known interface, then unfiltered, then no-args.
 /// Returns the first PropMap containing the mandatory "Id" key.
-async fn fetch_props(conn: &Connection, bus: &str, path: &str) -> PropMap {
+fn fetch_props(conns: &Conns, bus: &str, path: &str) -> PropMap {
     for iface in SNI_INTERFACES {
-        if let Ok(m) = conn.call_method(
+        if let Ok(m) = conns.fetch.call_method(
             Some(bus), path, Some("org.freedesktop.DBus.Properties"), "GetAll", &(iface,),
-        ).await {
+        ) {
             let map: PropMap = m.body().deserialize().unwrap_or_default();
             if map.contains_key("Id") { return map; }
         }
     }
-    if let Ok(m) = conn.call_method(
+    if let Ok(m) = conns.fetch.call_method(
         Some(bus), path, Some("org.freedesktop.DBus.Properties"), "GetAll", &("",),
-    ).await {
+    ) {
         let map: PropMap = m.body().deserialize().unwrap_or_default();
         if map.contains_key("Id") { return map; }
     }
-    if let Ok(m) = conn.call_method(
+    if let Ok(m) = conns.fetch.call_method(
         Some(bus), path, Some("org.freedesktop.DBus.Properties"), "GetAll", &(),
-    ).await {
+    ) {
         let map: PropMap = m.body().deserialize().unwrap_or_default();
         if map.contains_key("Id") { return map; }
     }
@@ -735,7 +821,7 @@ async fn fetch_props(conn: &Connection, bus: &str, path: &str) -> PropMap {
 }
 
 /// Last-resort: fetch each property individually.
-async fn fetch_props_individually(conn: &Connection, bus: &str, path: &str) -> PropMap {
+fn fetch_props_individually(conns: &Conns, bus: &str, path: &str) -> PropMap {
     use zbus::zvariant::Value;
     const PROPS: &[&str] = &[
         "Id", "Category", "Status", "Title",
@@ -745,9 +831,9 @@ async fn fetch_props_individually(conn: &Connection, bus: &str, path: &str) -> P
     ];
 
     for iface in SNI_INTERFACES {
-        let id_msg = match conn.call_method(
+        let id_msg = match conns.fetch.call_method(
             Some(bus), path, Some("org.freedesktop.DBus.Properties"), "Get", &(iface, "Id"),
-        ).await { Ok(m) => m, Err(_) => continue };
+        ) { Ok(m) => m, Err(_) => continue };
 
         let id_val: zbus::zvariant::OwnedValue = match id_msg.body().deserialize() {
             Ok(v) => v, Err(_) => continue,
@@ -765,9 +851,9 @@ async fn fetch_props_individually(conn: &Connection, bus: &str, path: &str) -> P
         if let Some(val) = id_inner { map.insert("Id".into(), val); }
 
         for prop in PROPS.iter().filter(|&&p| p != "Id") {
-            let Ok(msg) = conn.call_method(
+            let Ok(msg) = conns.fetch.call_method(
                 Some(bus), path, Some("org.freedesktop.DBus.Properties"), "Get", &(iface, prop),
-            ).await else { continue };
+            ) else { continue };
             let Ok(val): Result<zbus::zvariant::OwnedValue, _> = msg.body().deserialize() else { continue };
             let inner = match &*val {
                 Value::Value(v) => zbus::zvariant::OwnedValue::try_from(v.as_ref()).ok(),
@@ -780,23 +866,23 @@ async fn fetch_props_individually(conn: &Connection, bus: &str, path: &str) -> P
     PropMap::new()
 }
 
-async fn fetch_icon(conn: &Connection, service: &str, items: TrayItems) -> bool {
+fn fetch_icon(conns: &Conns, service: &str, items: TrayItems) -> bool {
     let (bus_name, obj_path) = split_service(service);
     let effective_bus = if bus_name.starts_with(':') {
         bus_name.to_string()
     } else {
-        resolve_unique_name(conn, bus_name).await.unwrap_or_else(|| bus_name.to_string())
+        resolve_unique_name(conns, bus_name).unwrap_or_else(|| bus_name.to_string())
     };
     let bus = effective_bus.as_str();
 
-    match try_introspect(conn, bus, obj_path).await {
+    match try_introspect(conns, bus, obj_path) {
         Err(())       => return false,
         Ok(Some(xml)) if !xml.is_empty() && !xml_has_sni_interface(&xml) && !xml_has_properties_interface(&xml) => return false,
         _             => {}
     }
 
-    let mut all = fetch_props(conn, bus, obj_path).await;
-    if all.is_empty() { all = fetch_props_individually(conn, bus, obj_path).await; }
+    let mut all = fetch_props(conns, bus, obj_path);
+    if all.is_empty() { all = fetch_props_individually(conns, bus, obj_path); }
     if all.is_empty() { return false; }
 
     let id_str = match prop_str(&all, "Id").filter(|s| !s.is_empty()) {
@@ -868,17 +954,17 @@ async fn fetch_icon(conn: &Connection, service: &str, items: TrayItems) -> bool 
 // DBusMenu fetching
 // ============================================================================
 
-async fn fetch_menu_internal(
+fn fetch_menu_internal(
     conn: &Connection, bus_name: &str, menu_path: &str, service_id: &str, items: TrayItems,
 ) {
-    let result = tokio::time::timeout(T_PROBE, conn.call_method(
+    let result = conn.call_method(
         Some(bus_name), menu_path,
         Some("com.canonical.dbusmenu"), "GetLayout",
         &(0i32, -1i32, Vec::<String>::new()),
-    )).await;
+    );
     let msg = match result {
-        Ok(Ok(m)) => m,
-        _         => { mark_menu_loaded(&items, service_id); return; }
+        Ok(m) => m,
+        _     => { mark_menu_loaded(&items, service_id); return; }
     };
 
     type MenuNodeRaw = (i32, HashMap<String, zbus::zvariant::OwnedValue>, Vec<zbus::zvariant::OwnedValue>);

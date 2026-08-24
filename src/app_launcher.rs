@@ -71,12 +71,23 @@ pub struct AppCache {
 
 #[derive(Default)]
 struct IconCache {
-    texture:       Option<egui::TextureHandle>,
+    texture:       Option<crate::icon_gpu::GpuTexture>,
     last_modified: Option<time::SystemTime>,
 }
 
+/// Loads PNG/SVG/ICO icons straight to GPU textures. PNG and SVG both go
+/// through `icon_gpu` (SVG is rasterized on the fly with the dependency-free
+/// rasterizer in `svg_raster` and cached to a real `.png` on disk under
+/// `cache_dir` so it's only ever rasterized once); ICO is unpacked with the
+/// small `ico` crate. See `src/icon_gpu.rs` for the GPU upload path.
 pub struct IconManager {
     icon_textures: HashMap<String, IconCache>,
+    /// Set once eframe hands us a wgpu backend (first frame). Icons decode
+    /// to nothing before that, which in practice never happens — eframe
+    /// creates its render state before the first `ui()` call.
+    render_state:  Option<eframe::egui_wgpu::RenderState>,
+    /// Where on-the-fly SVG→PNG conversions are cached (`Config::icon_cache_dir`).
+    cache_dir:     PathBuf,
 }
 
 // ============================================================================
@@ -332,11 +343,19 @@ fn get_all_cached_apps() -> Vec<App> {
 // ============================================================================
 
 impl IconManager {
-    pub fn new() -> Self {
-        Self { icon_textures: HashMap::new() }
+    pub fn new(cache_dir: PathBuf) -> Self {
+        Self { icon_textures: HashMap::new(), render_state: None, cache_dir }
     }
 
-    pub fn get_texture(&mut self, ctx: &egui::Context, icon_path: &str) -> Option<egui::TextureHandle> {
+    /// Called once per frame from `EframeWrapper::ui` (cheap: `RenderState`'s
+    /// fields are already handle-based under the hood, so cloning it is not
+    /// a real GPU-object copy). Icons can't be uploaded before eframe hands
+    /// this over, which in practice is available from the very first frame.
+    pub fn set_render_state(&mut self, rs: eframe::egui_wgpu::RenderState) {
+        self.render_state = Some(rs);
+    }
+
+    pub fn get_texture(&mut self, _ctx: &egui::Context, icon_path: &str) -> Option<crate::icon_gpu::GpuTexture> {
         let needs_reload = self.icon_textures.get(icon_path)
             .map_or(true, |cache| {
                 fs::metadata(icon_path)
@@ -345,77 +364,77 @@ impl IconManager {
                     .map_or(true, |mod_time| cache.last_modified.map_or(true, |lm| lm != mod_time))
             });
 
-        if needs_reload {
-            let img = Self::load_image(icon_path).unwrap_or_else(|_| Self::create_placeholder());
-            let tex = ctx.load_texture(icon_path, img, Default::default());
-            self.icon_textures.insert(icon_path.to_owned(), IconCache {
-                texture:       Some(tex.clone()),
-                last_modified: fs::metadata(icon_path).and_then(|m| m.modified()).ok(),
-            });
-            Some(tex)
-        } else {
-            self.icon_textures.get(icon_path).and_then(|c| c.texture.clone())
+        if !needs_reload {
+            return self.icon_textures.get(icon_path).and_then(|c| c.texture);
+        }
+
+        // Nothing to upload to yet — eframe hasn't handed over its wgpu
+        // backend (shouldn't happen past the first frame).
+        let render_state = self.render_state.clone()?;
+
+        let (rgba, w, h) = Self::load_bytes(icon_path, &self.cache_dir)
+            .unwrap_or_else(|_| Self::placeholder_bytes());
+        let tex = crate::icon_gpu::upload_rgba(&render_state, &rgba, w, h);
+
+        if let Some(old) = self.icon_textures.get(icon_path).and_then(|c| c.texture) {
+            crate::icon_gpu::free_texture(&render_state, old);
+        }
+        self.icon_textures.insert(icon_path.to_owned(), IconCache {
+            texture:       Some(tex),
+            last_modified: fs::metadata(icon_path).and_then(|m| m.modified()).ok(),
+        });
+        Some(tex)
+    }
+
+    /// Upload raw RGBA8 bytes that are already in memory (tray icons arrive
+    /// this way straight from D-Bus — no file, nothing to decode) without
+    /// going through the path-keyed file cache above.
+    pub fn upload_raw(&self, rgba: &[u8], w: u32, h: u32) -> Option<crate::icon_gpu::GpuTexture> {
+        Some(crate::icon_gpu::upload_rgba(self.render_state.as_ref()?, rgba, w, h))
+    }
+
+    /// Release a texture's GPU memory — call when replacing or evicting a
+    /// cache entry outside of `get_texture`'s own path-keyed cache (e.g. the
+    /// tray icon cache in `gui.rs`, which tracks its own eviction).
+    pub fn free_texture(&self, tex: crate::icon_gpu::GpuTexture) {
+        if let Some(rs) = &self.render_state { crate::icon_gpu::free_texture(rs, tex); }
+    }
+
+    /// Decode any supported icon file to raw RGBA8 bytes. PNG and SVG go
+    /// through `icon_gpu` (SVG is rasterized on the fly and cached to a real
+    /// PNG on disk there); ICO is decoded here since it's the one format
+    /// that still needs its own small dependency (`ico`).
+    fn load_bytes(path: &str, cache_dir: &Path) -> Result<(Vec<u8>, u32, u32), Box<dyn std::error::Error>> {
+        let p = Path::new(path);
+        match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+            Some("ico") => load_ico(path).or_else(|_| Ok(crate::icon_gpu::load_png_bytes(p)?)),
+            _ => Ok(crate::icon_gpu::load_or_convert_icon_bytes(p, cache_dir, 32)?),
         }
     }
 
-    fn load_image(path: &str) -> Result<egui::ColorImage, Box<dyn std::error::Error>> {
-        let lower = path.to_lowercase();
-        if lower.ends_with(".svg") {
-            let (rgba, w, h) = crate::svg::rasterize(&fs::read(path)?, 32)?;
-            return Ok(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba));
-        }
-        if lower.ends_with(".png") { return load_png(path); }
-        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return load_jpeg(path); }
-        if lower.ends_with(".ico") {
-            if let Ok(img) = load_ico(path) { return Ok(img); }
-            if let Ok(img) = load_png(path) { return Ok(img); }
-        }
-        Err(format!("unsupported image format: {path}").into())
-    }
-
-    fn create_placeholder() -> egui::ColorImage {
-        egui::ColorImage::from_rgba_unmultiplied([16, 16], &[127u8; 16 * 16 * 4])
+    fn placeholder_bytes() -> (Vec<u8>, u32, u32) {
+        (vec![127u8; 16 * 16 * 4], 16, 16)
     }
 }
 
 // ── per-format image decoders (replace the `image` crate) ───────────────────
+// PNG decoding and SVG-to-PNG conversion now live in `icon_gpu`/`svg_raster`
+// (both decode straight to raw RGBA8 for direct GPU upload — see there for
+// the "why no tiny-skia/resvg/image" rationale). ICO stays here: it's a
+// container format, not a rasterizer, so it doesn't fit either of those
+// modules, and pulling in a whole separate crate for ~15 lines of glue
+// isn't worth it. JPEG support has been dropped entirely along with the
+// `image` crate — no freedesktop icon theme ships JPEG icons.
 
-fn load_png(path: &str) -> Result<egui::ColorImage, Box<dyn std::error::Error>> {
-    // png 0.18: Decoder requires BufRead + Seek; output_buffer_size() returns Option<usize>
-    let file    = std::io::BufReader::new(std::fs::File::open(path)?);
-    let decoder = png::Decoder::new(file);
-    let mut reader = decoder.read_info()?;
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
-    let info = reader.next_frame(&mut buf)?;
-    let (w, h) = (info.width as usize, info.height as usize);
-    let src = &buf[..info.buffer_size()];
-    let rgba: Vec<u8> = match info.color_type {
-        png::ColorType::Rgba          => src.to_vec(),
-        png::ColorType::Rgb           => src.chunks(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha=> src.chunks(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-        png::ColorType::Grayscale     => src.iter().flat_map(|&v|  [v,    v,    v,    255 ]).collect(),
-        png::ColorType::Indexed       => return Err("indexed PNG not supported".into()),
-    };
-    Ok(egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba))
-}
-
-fn load_jpeg(path: &str) -> Result<egui::ColorImage, Box<dyn std::error::Error>> {
-    use image::GenericImageView;
-    let img = image::open(path)?;
-    let (w, h) = img.dimensions();
-    let rgba = img.into_rgba8().into_raw();
-    Ok(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba))
-}
-
-fn load_ico(path: &str) -> Result<egui::ColorImage, Box<dyn std::error::Error>> {
+fn load_ico(path: &str) -> Result<(Vec<u8>, u32, u32), Box<dyn std::error::Error>> {
     let file  = std::fs::File::open(path)?;
     let icon  = ico::IconDir::read(file)?;
     // Pick the largest entry.
     let entry = icon.entries().iter().max_by_key(|e| e.width() as u32 * e.height() as u32)
         .ok_or("empty ICO")?;
     let img   = entry.decode()?;
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    Ok(egui::ColorImage::from_rgba_unmultiplied([w, h], img.rgba_data()))
+    let (w, h) = (img.width(), img.height());
+    Ok((img.rgba_data().to_vec(), w, h))
 }
 
 pub fn resolve_icon_path(app_name: &str, icon_name: &str, config: &crate::gui::Config) -> Option<String> {

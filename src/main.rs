@@ -3,7 +3,8 @@ mod app_launcher;
 mod gui;
 mod sni;
 mod paths;
-mod svg;
+mod icon_gpu;
+mod svg_raster;
 
 use std::{
     io::{Read, Write},

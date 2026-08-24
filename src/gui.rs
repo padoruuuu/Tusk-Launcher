@@ -720,9 +720,9 @@ fn set_widget_bg(style: &mut eframe::egui::Style, base: eframe::egui::Color32, h
     let w = &mut style.visuals.widgets;
     w.inactive.bg_fill = base;  w.hovered.bg_fill = hover;  w.active.bg_fill = base;
     w.inactive.weak_bg_fill = base; w.hovered.weak_bg_fill = hover; w.active.weak_bg_fill = base;
-    w.inactive.bg_stroke = eframe::egui::Stroke::new(0.0, t);
-    w.hovered.bg_stroke  = eframe::egui::Stroke::new(0.0, t);
-    w.active.bg_stroke   = eframe::egui::Stroke::new(0.0, t);
+    w.inactive.bg_stroke = eframe::egui::Stroke::new(0.0_f32, t);
+    w.hovered.bg_stroke  = eframe::egui::Stroke::new(0.0_f32, t);
+    w.active.bg_stroke   = eframe::egui::Stroke::new(0.0_f32, t);
     w.hovered.expansion = 0.0;
     w.active.expansion  = 0.0;
 }
@@ -1029,14 +1029,14 @@ impl EframeGui {
                     current_volume: 0.0,
                     editing_windows: HashMap::new(),
                     focused: false,
-                    icon_manager: crate::app_launcher::IconManager::new(),
+                    icon_manager: crate::app_launcher::IconManager::new(cfg.icon_cache_dir.clone()),
                     layout,
                     cached_time,
                     last_time_update: Instant::now(),
                     theme,
                     config: cfg,
                     sni_host,
-                    // Key: icon.id (or "{id}_attn"). Value: (icon_rev, TextureHandle).
+                    // Key: icon.id (or "{id}_attn"). Value: (icon_rev, GpuTexture).
                     // Re-uploaded when icon_rev differs from stored rev.
                     tray_textures: HashMap::new(),
                     tray_name_cache: HashMap::new(),
@@ -1064,7 +1064,7 @@ struct EframeWrapper {
     config:           Config,
     sni_host:         Option<crate::sni::SniHost>,
     /// (icon_rev, handle) — re-uploaded when rev changes.
-    tray_textures:    HashMap<String, (u32, eframe::egui::TextureHandle)>,
+    tray_textures:    HashMap<String, (u32, crate::icon_gpu::GpuTexture)>,
     tray_name_cache:  HashMap<String, Option<String>>,
     tray_menu_open:    Option<String>,
     tray_menu_fetched: Option<String>,
@@ -1109,9 +1109,9 @@ impl EframeWrapper {
                     s.visuals.widgets.hovered.weak_bg_fill = hover.unwrap_or(base);
                     s.visuals.widgets.active          = vis;
                     let t = eframe::egui::Color32::TRANSPARENT;
-                    s.visuals.widgets.inactive.bg_stroke = eframe::egui::Stroke::new(0.0, t);
-                    s.visuals.widgets.hovered.bg_stroke  = eframe::egui::Stroke::new(0.0, t);
-                    s.visuals.widgets.active.bg_stroke   = eframe::egui::Stroke::new(0.0, t);
+                    s.visuals.widgets.inactive.bg_stroke = eframe::egui::Stroke::new(0.0_f32, t);
+                    s.visuals.widgets.hovered.bg_stroke  = eframe::egui::Stroke::new(0.0_f32, t);
+                    s.visuals.widgets.active.bg_stroke   = eframe::egui::Stroke::new(0.0_f32, t);
                     s.visuals.widgets.hovered.expansion  = 0.0;
                     s.visuals.widgets.active.expansion   = 0.0;
                 }, |ui| {
@@ -1311,9 +1311,11 @@ impl EframeWrapper {
                     .map(|(rev, _)| *rev != icon.icon_rev)
                     .unwrap_or(true);
                 if needs_upload {
-                    let img    = egui::ColorImage::from_rgba_unmultiplied([tex_w as usize, tex_h as usize], tex_rgba);
-                    let handle = ctx.load_texture(&tex_key, img, egui::TextureOptions::LINEAR);
-                    self.tray_textures.insert(tex_key.clone(), (icon.icon_rev, handle));
+                    if let Some(tex) = self.icon_manager.upload_raw(tex_rgba, tex_w, tex_h) {
+                        if let Some((_, old)) = self.tray_textures.insert(tex_key.clone(), (icon.icon_rev, tex)) {
+                            self.icon_manager.free_texture(old);
+                        }
+                    }
                 }
             }
 
@@ -1361,7 +1363,7 @@ impl EframeWrapper {
             if resp.hovered() || self.tray_menu_open.as_deref() == Some(&icon.id) {
                 ui.painter().rect_stroke(
                     icon_rect, 2.0,
-                    egui::Stroke::new(1.0, egui::Color32::from_white_alpha(100)),
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(100)),
                     egui::StrokeKind::Middle,
                 );
             }
@@ -1774,9 +1776,17 @@ fn render_menu_items(
 // ============================================================================
 
 impl eframe::App for EframeWrapper {
-    fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.app.update();
+
+        // Icons decode straight to GPU textures now (see icon_gpu.rs) — hand
+        // the icon manager eframe's wgpu handles once they're available.
+        // Cheap: RenderState's fields are already Arc/handle-based, so this
+        // clone isn't a real GPU-resource copy, just a refcount bump.
+        if let Some(rs) = frame.wgpu_render_state() {
+            self.icon_manager.set_render_state(rs.clone());
+        }
 
         if self.config.enable_audio_control {
             self.current_volume = self.audio_controller.get_volume();

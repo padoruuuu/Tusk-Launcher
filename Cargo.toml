@@ -32,13 +32,16 @@ serde = { version = "1.0", default-features = false, features = ["derive", "std"
 egui   = { version = "0.34", default-features = false, features = ["default_fonts"] }
 eframe = { version = "0.34", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
 
-# Image support — replaced `image` crate (pulls in color_quant, bytemuck, num-traits etc.)
-# png/ico for app icons; image is already compiled by arboard→egui-winit so
-# declaring it here costs zero new crates — jpeg support via image avoids the
-# heavier standalone jpeg-decoder + byteorder-lite deps.
-png   = { version = "0.18", default-features = false }
-ico   = { version = "0.5",  default-features = false }
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# Image support — PNG icons are decoded straight to raw RGBA8 bytes with the
+# tiny, zero-dependency `png` crate and uploaded directly to a wgpu::Texture
+# (see src/icon_gpu.rs). `ico` is kept for .ico container parsing (it just
+# unpacks embedded PNG/BMP frames to raw RGBA, no rasterization). The `image`
+# crate is gone entirely — it was only here for JPEG icons, which no
+# freedesktop icon theme actually ships, so it's not worth the dependency
+# weight (color_quant, bytemuck, num-traits, and a JPEG decoder) for a
+# suckless icon pipeline.
+png = { version = "0.18", default-features = false }
+ico = { version = "0.5",  default-features = false }
 
 # wgpu backend features — eframe declares wgpu with default-features=false (only "std"),
 # so no GPU backend is compiled in unless we unify features here at the top level.
@@ -56,13 +59,24 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # wgsl: shader language used by egui's internal render pipelines.
 wgpu = { version = "29", default-features = false, features = ["vulkan", "wgsl"] }
 
-# SVG support — hand-rolled rasterizer; no font stack, no C code
-tiny-skia  = { version = "0.12", default-features = false, features = ["std"] }
+# NOTE: tiny-skia / resvg (CPU rasterization) have been removed entirely.
+# SVG icons are still supported — rasterized on the fly by the small
+# dependency-free rasterizer in src/svg_raster.rs (std only) and cached to
+# a real .png on disk (see icon_gpu::load_or_convert_icon_bytes) so each
+# icon is only ever rasterized once.
 
-# SNI tray host — D-Bus via zbus + tokio
-zbus  = { version = "5", default-features = false, features = ["tokio"] }
-tokio = { version = "1", default-features = false, features = ["rt", "time", "net", "sync"] }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# SNI tray host — D-Bus via zbus, fully synchronous.
+# `async-io` is zbus's own default backend (NOT tokio): it spawns one small
+# self-driving background thread per connection (confirmed in zbus's own
+# source, connection/builder.rs::start_internal_executor) and needs nothing
+# from us to keep running. `blocking-api` adds the `zbus::blocking::*`
+# types (Connection, MessageIterator, fdo::DBusProxy) our own code calls
+# synchronously — see src/sni.rs's module doc for the full rationale.
+# Removing tokio drops tokio+mio+socket2 from the dependency tree; the
+# async-io backend's own dependency (`polling`) was already forced in
+# regardless by `calloop` (winit's Wayland backend), so this isn't trading
+# one dependency chain for an equally large new one.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 # libc for local-time (already transitive via zbus→nix→libc; explicit here for direct use).
 # Replaces the `time` crate (time, time-core, time-macros, deranged, powerfmt, num-conv).
