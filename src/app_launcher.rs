@@ -8,7 +8,6 @@ use std::{
     thread,
     time,
 };
-use eframe::egui;
 
 use serde::{Serialize, Deserialize};
 
@@ -67,27 +66,6 @@ pub struct AppEntry {
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct AppCache {
     pub apps: Vec<(String, AppEntry)>,
-}
-
-#[derive(Default)]
-struct IconCache {
-    texture:       Option<crate::icon_gpu::GpuTexture>,
-    last_modified: Option<time::SystemTime>,
-}
-
-/// Loads PNG/SVG/ICO icons straight to GPU textures. PNG and SVG both go
-/// through `icon_gpu` (SVG is rasterized on the fly with the dependency-free
-/// rasterizer in `svg_raster` and cached to a real `.png` on disk under
-/// `cache_dir` so it's only ever rasterized once); ICO is unpacked with the
-/// small `ico` crate. See `src/icon_gpu.rs` for the GPU upload path.
-pub struct IconManager {
-    icon_textures: HashMap<String, IconCache>,
-    /// Set once eframe hands us a wgpu backend (first frame). Icons decode
-    /// to nothing before that, which in practice never happens — eframe
-    /// creates its render state before the first `ui()` call.
-    render_state:  Option<eframe::egui_wgpu::RenderState>,
-    /// Where on-the-fly SVG→PNG conversions are cached (`Config::icon_cache_dir`).
-    cache_dir:     PathBuf,
 }
 
 // ============================================================================
@@ -321,6 +299,16 @@ fn get_cached_data(app_name: &str) -> Option<(Option<String>, Option<String>, Op
         })
 }
 
+/// Drop cache entries for apps the filesystem scan no longer finds
+/// (uninstalled programs), so they stop being listed or shown as recent.
+fn prune_cache(installed: &HashSet<String>) {
+    if let Ok(mut cache) = APP_CACHE.lock() {
+        let before = cache.apps.len();
+        cache.apps.retain(|(name, _)| installed.contains(name));
+        if cache.apps.len() != before { let _ = save_cache(&cache); }
+    }
+}
+
 /// Returns cached apps that have a known exec command. These are shown immediately
 /// while the background filesystem scan is in progress.
 fn get_all_cached_apps() -> Vec<App> {
@@ -338,106 +326,7 @@ fn get_all_cached_apps() -> Vec<App> {
         .unwrap_or_default()
 }
 
-// ============================================================================
-// Icon management
-// ============================================================================
-
-impl IconManager {
-    pub fn new(cache_dir: PathBuf) -> Self {
-        Self { icon_textures: HashMap::new(), render_state: None, cache_dir }
-    }
-
-    /// Called once per frame from `EframeWrapper::ui` (cheap: `RenderState`'s
-    /// fields are already handle-based under the hood, so cloning it is not
-    /// a real GPU-object copy). Icons can't be uploaded before eframe hands
-    /// this over, which in practice is available from the very first frame.
-    pub fn set_render_state(&mut self, rs: eframe::egui_wgpu::RenderState) {
-        self.render_state = Some(rs);
-    }
-
-    pub fn get_texture(&mut self, _ctx: &egui::Context, icon_path: &str) -> Option<crate::icon_gpu::GpuTexture> {
-        let needs_reload = self.icon_textures.get(icon_path)
-            .map_or(true, |cache| {
-                fs::metadata(icon_path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .map_or(true, |mod_time| cache.last_modified.map_or(true, |lm| lm != mod_time))
-            });
-
-        if !needs_reload {
-            return self.icon_textures.get(icon_path).and_then(|c| c.texture);
-        }
-
-        // Nothing to upload to yet — eframe hasn't handed over its wgpu
-        // backend (shouldn't happen past the first frame).
-        let render_state = self.render_state.clone()?;
-
-        let (rgba, w, h) = Self::load_bytes(icon_path, &self.cache_dir)
-            .unwrap_or_else(|_| Self::placeholder_bytes());
-        let tex = crate::icon_gpu::upload_rgba(&render_state, &rgba, w, h);
-
-        if let Some(old) = self.icon_textures.get(icon_path).and_then(|c| c.texture) {
-            crate::icon_gpu::free_texture(&render_state, old);
-        }
-        self.icon_textures.insert(icon_path.to_owned(), IconCache {
-            texture:       Some(tex),
-            last_modified: fs::metadata(icon_path).and_then(|m| m.modified()).ok(),
-        });
-        Some(tex)
-    }
-
-    /// Upload raw RGBA8 bytes that are already in memory (tray icons arrive
-    /// this way straight from D-Bus — no file, nothing to decode) without
-    /// going through the path-keyed file cache above.
-    pub fn upload_raw(&self, rgba: &[u8], w: u32, h: u32) -> Option<crate::icon_gpu::GpuTexture> {
-        Some(crate::icon_gpu::upload_rgba(self.render_state.as_ref()?, rgba, w, h))
-    }
-
-    /// Release a texture's GPU memory — call when replacing or evicting a
-    /// cache entry outside of `get_texture`'s own path-keyed cache (e.g. the
-    /// tray icon cache in `gui.rs`, which tracks its own eviction).
-    pub fn free_texture(&self, tex: crate::icon_gpu::GpuTexture) {
-        if let Some(rs) = &self.render_state { crate::icon_gpu::free_texture(rs, tex); }
-    }
-
-    /// Decode any supported icon file to raw RGBA8 bytes. PNG and SVG go
-    /// through `icon_gpu` (SVG is rasterized on the fly and cached to a real
-    /// PNG on disk there); ICO is decoded here since it's the one format
-    /// that still needs its own small dependency (`ico`).
-    fn load_bytes(path: &str, cache_dir: &Path) -> Result<(Vec<u8>, u32, u32), Box<dyn std::error::Error>> {
-        let p = Path::new(path);
-        match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
-            Some("ico") => load_ico(path).or_else(|_| Ok(crate::icon_gpu::load_png_bytes(p)?)),
-            _ => Ok(crate::icon_gpu::load_or_convert_icon_bytes(p, cache_dir, 32)?),
-        }
-    }
-
-    fn placeholder_bytes() -> (Vec<u8>, u32, u32) {
-        (vec![127u8; 16 * 16 * 4], 16, 16)
-    }
-}
-
-// ── per-format image decoders (replace the `image` crate) ───────────────────
-// PNG decoding and SVG-to-PNG conversion now live in `icon_gpu`/`svg_raster`
-// (both decode straight to raw RGBA8 for direct GPU upload — see there for
-// the "why no tiny-skia/resvg/image" rationale). ICO stays here: it's a
-// container format, not a rasterizer, so it doesn't fit either of those
-// modules, and pulling in a whole separate crate for ~15 lines of glue
-// isn't worth it. JPEG support has been dropped entirely along with the
-// `image` crate — no freedesktop icon theme ships JPEG icons.
-
-fn load_ico(path: &str) -> Result<(Vec<u8>, u32, u32), Box<dyn std::error::Error>> {
-    let file  = std::fs::File::open(path)?;
-    let icon  = ico::IconDir::read(file)?;
-    // Pick the largest entry.
-    let entry = icon.entries().iter().max_by_key(|e| e.width() as u32 * e.height() as u32)
-        .ok_or("empty ICO")?;
-    let img   = entry.decode()?;
-    let (w, h) = (img.width(), img.height());
-    Ok((img.rgba_data().to_vec(), w, h))
-}
-
-pub fn resolve_icon_path(app_name: &str, icon_name: &str, config: &crate::gui::Config) -> Option<String> {
+pub fn resolve_icon_path(app_name: &str, icon_name: &str, config: &crate::theme::Config) -> Option<String> {
     if icon_name.is_empty() || !config.enable_icons { return None; }
 
     if let Some((cached_icon, _, _)) = get_cached_data(app_name) {
@@ -564,63 +453,248 @@ fn get_icon_search_paths() -> Vec<PathBuf> {
 // Desktop entry parsing
 // ============================================================================
 
-fn parse_desktop_entry(path: &Path) -> Option<(String, String, String)> {
-    let content  = fs::read_to_string(path).ok()?;
-    let mut name     = None;
-    let mut exec     = None;
-    let mut icon     = None;
-    let mut wm_class = None;
+/// A parsed `.desktop` file. `exec` is a ready-to-run shell command line.
+#[derive(Clone)]
+struct DesktopEntry {
+    name:     String,
+    exec:     String,
+    icon:     String,
+    /// `Path=` key: working directory the program must be started in.
+    work_dir: Option<String>,
+    /// The .desktop file this came from (used for `gio launch` fallback).
+    source:   PathBuf,
+}
+
+fn log_launch(msg: &str) {
+    use std::io::Write;
+    let dir = crate::paths::cache_home_dir().join("tusk-launcher");
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir.join("launch.log")) {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
+/// Working directories (`Path=`) of scanned entries, keyed by app name.
+static WORK_DIRS: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Undo the string-level escapes of the Desktop Entry spec (`\s \n \t \r \\`).
+fn unescape_desktop_string(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut it = v.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' { out.push(c); continue; }
+        match it.next() {
+            Some('s')  => out.push(' '),
+            Some('n')  => out.push('\n'),
+            Some('t')  => out.push('\t'),
+            Some('r')  => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(o)    => { out.push('\\'); out.push(o); }
+            None       => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Split an `Exec=` value (already string-unescaped) into arguments using the
+/// spec's quoting rules: double quotes group, and inside them `\"`, `` \` ``,
+/// `\$` and `\\` are escapes.
+fn split_exec_args(exec: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut have = false;
+    let mut in_q = false;
+    let mut it = exec.chars().peekable();
+    while let Some(c) = it.next() {
+        if in_q {
+            match c {
+                '"'  => in_q = false,
+                '\\' => match it.peek() {
+                    Some('"') | Some('`') | Some('$') | Some('\\') => cur.push(it.next().unwrap()),
+                    _ => cur.push('\\'),
+                },
+                _ => cur.push(c),
+            }
+        } else if c == '"' {
+            in_q = true; have = true;
+        } else if c.is_whitespace() {
+            if have { args.push(std::mem::take(&mut cur)); have = false; }
+        } else {
+            cur.push(c); have = true;
+        }
+    }
+    if have { args.push(cur); }
+    args
+}
+
+fn shell_quote(a: &str) -> String {
+    if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c)) {
+        a.to_string()
+    } else {
+        format!("'{}'", a.replace('\'', "'\\''"))
+    }
+}
+
+fn expand_tilde(p: &str) -> String {
+    match (p.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(h)) => format!("{}/{}", h.trim_end_matches('/'), rest),
+        _ => p.to_string(),
+    }
+}
+
+fn find_in_path(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+        .unwrap_or(false)
+}
+
+/// Wrap `cmd` so it runs inside a terminal emulator (for `Terminal=true`).
+fn wrap_in_terminal(cmd: &str) -> String {
+    let q = shell_quote(cmd);
+    if let Ok(t) = std::env::var("TERMINAL") {
+        if !t.trim().is_empty() { return format!("{} -e sh -c {}", t.trim(), q); }
+    }
+    for (bin, flag) in [("x-terminal-emulator", "-e"), ("kitty", ""), ("alacritty", "-e"),
+                        ("foot", ""), ("wezterm", "start --"), ("konsole", "-e"),
+                        ("gnome-terminal", "--"), ("xfce4-terminal", "-x"),
+                        ("kgx", "--"), ("xterm", "-e")] {
+        if find_in_path(bin) {
+            return format!("{} {} sh -c {}", bin, flag, q).replace("  ", " ");
+        }
+    }
+    cmd.to_string()
+}
+
+fn parse_desktop_entry(path: &Path) -> Option<DesktopEntry> {
+    let content = fs::read_to_string(path).ok()?;
+    let mut in_main  = false;
+    let (mut name, mut exec, mut icon, mut work_dir, mut url) = (None, None, None, None, None);
+    let mut terminal = false;
+    let mut hidden   = false;
+    let mut try_exec: Option<String> = None;
+    let mut kind     = String::new();
 
     for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_main = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main || line.starts_with('#') { continue; }
         if let Some((key, value)) = line.split_once('=') {
             let value = value.trim().to_string();
             match key.trim() {
-                "Name"           if name.is_none()     => name     = Some(value),
-                "Exec"           if exec.is_none()     => exec     = Some(value),
-                "Icon"           if icon.is_none()     => icon     = Some(value),
-                "StartupWMClass" if wm_class.is_none() => wm_class = Some(value),
+                "Type"     => kind     = value,
+                "Name"     if name.is_none()     => name     = Some(unescape_desktop_string(&value)),
+                "Exec"     if exec.is_none()     => exec     = Some(value),
+                "Icon"     if icon.is_none()     => icon     = Some(value),
+                "Path"     if work_dir.is_none() => work_dir = Some(expand_tilde(&unescape_desktop_string(&value))),
+                "URL"      if url.is_none()      => url      = Some(value),
+                "Terminal" => terminal = value.eq_ignore_ascii_case("true"),
+                "Hidden"   => hidden   = value.eq_ignore_ascii_case("true"),
+                "TryExec"  if try_exec.is_none() => try_exec = Some(expand_tilde(&unescape_desktop_string(&value))),
                 _ => {}
             }
         }
     }
-
-    let mut exec = exec?;
-
-    // Strip all field codes per FreeDesktop Desktop Entry Specification §7.
-    // File/URL codes are removed — we launch without file arguments.
-    // Deprecated codes (%d %D %n %N %v %m) are removed per spec.
-    for placeholder in ["%f", "%F", "%u", "%U", "%c", "%k",
-                         "%d", "%D", "%n", "%N", "%v", "%m", "@@"] {
-        exec = exec.replace(placeholder, "");
+    if hidden { return None; }
+    // Per spec, a TryExec binary that no longer exists means "not installed".
+    if let Some(t) = &try_exec {
+        let present = if t.starts_with('/') { Path::new(t).exists() } else { find_in_path(t) };
+        if !present { return None; }
     }
-    // %i expands to "--icon <name>" per spec; remove entirely if no icon.
-    if let Some(icon_val) = &icon {
-        exec = exec.replace("%i", &format!("--icon {}", icon_val));
+
+    let name = name.unwrap_or_else(|| {
+        path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    });
+    if name.is_empty() { return None; }
+
+    // "Link" style desktop files (KDE/GNOME "create link") have no Exec, only URL=.
+    let command = if let (Some(u), true) = (&url, exec.is_none() || kind == "Link") {
+        format!("xdg-open {}", shell_quote(u))
     } else {
-        exec = exec.replace("%i", "");
-    }
-    // StartupWMClass is a window-manager hint for taskbar matching.
-    // It must NOT be passed as --class to the executable — apps like
-    // Blender and EasyEffects do not accept that flag and exit silently.
-    let _ = wm_class; // suppress unused-variable warning
+        let raw  = unescape_desktop_string(&exec?);
+        let icon_v = icon.clone().unwrap_or_default();
+        let mut argv: Vec<String> = Vec::new();
+        for arg in split_exec_args(&raw) {
+            if arg == "%i" {
+                if !icon_v.is_empty() { argv.push("--icon".into()); argv.push(icon_v.clone()); }
+                continue;
+            }
+            // Expand/strip field codes inside this argument.
+            let mut out = String::new();
+            let mut it = arg.chars();
+            while let Some(c) = it.next() {
+                if c != '%' { out.push(c); continue; }
+                match it.next() {
+                    Some('%') => out.push('%'),
+                    Some('c') => out.push_str(&name),
+                    Some('k') => out.push_str(&path.to_string_lossy()),
+                    Some(_)   => {}            // %f %F %u %U %d %D %n %N %v %m %i: dropped
+                    None      => {}
+                }
+            }
+            if !out.is_empty() || !arg.contains('%') { argv.push(out); }
+        }
+        if argv.is_empty() { return None; }
+        argv[0] = expand_tilde(&argv[0]);
+        argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ")
+    };
 
-    Some((name?, exec.trim().to_string(), icon.unwrap_or_default()))
+    let command = if terminal { wrap_in_terminal(&command) } else { command };
+    Some(DesktopEntry { name, exec: command, icon: icon.unwrap_or_default(), work_dir, source: path.to_path_buf() })
 }
 
-fn get_desktop_entries() -> Vec<(String, String, String)> {
+/// Collect `.desktop` files from `dir`, descending up to `depth` sub-folders
+/// (Wine and some menus keep entries in nested folders).
+fn collect_desktop_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.filter_map(Result::ok) {
+        let p = entry.path();
+        if p.is_dir() {
+            if depth > 0 { collect_desktop_files(&p, depth - 1, out); }
+        } else if p.extension().map_or(false, |e| e == "desktop") {
+            out.push(p);
+        }
+    }
+}
+
+/// The user's Desktop folder (`XDG_DESKTOP_DIR`, defaulting to `~/Desktop`).
+fn desktop_dir() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let cfg  = crate::paths::config_home().join("user-dirs.dirs");
+    if let Ok(c) = fs::read_to_string(cfg) {
+        for l in c.lines() {
+            if let Some(v) = l.trim().strip_prefix("XDG_DESKTOP_DIR=") {
+                let v = v.trim().trim_matches('"').replace("$HOME", &home);
+                if v.starts_with('/') { return Some(PathBuf::from(v)); }
+            }
+        }
+    }
+    Some(PathBuf::from(home).join("Desktop"))
+}
+
+fn get_desktop_entries() -> Vec<DesktopEntry> {
     let data_home = crate::paths::data_home();
     let mut app_dirs: Vec<PathBuf> = crate::paths::data_dirs().into_iter()
         .map(|d| d.join("applications"))
         .collect();
     app_dirs.push(data_home.join("applications"));
     app_dirs.push(data_home.join("flatpak/exports/share/applications"));
-    app_dirs.into_iter()
-        .filter_map(|dir| fs::read_dir(dir).ok())
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().map_or(false, |ext| ext == "desktop"))
-        .filter_map(|entry| parse_desktop_entry(&entry.path()))
-        .collect()
+
+    let mut files = Vec::new();
+    for d in &app_dirs { collect_desktop_files(d, 3, &mut files); }
+    // Links the user created on the desktop.
+    if let Some(d) = desktop_dir() { collect_desktop_files(&d, 0, &mut files); }
+
+    let entries: Vec<DesktopEntry> = files.iter().filter_map(|f| parse_desktop_entry(f)).collect();
+    if let Ok(mut wd) = WORK_DIRS.lock() {
+        for e in &entries {
+            if let Some(w) = &e.work_dir { wd.insert(e.name.clone(), w.clone()); }
+        }
+    }
+    entries
 }
 
 // ============================================================================
@@ -737,7 +811,7 @@ fn search_apps(query_lower: &str, apps: &[App], max: usize) -> Vec<usize> {
 /// Old implementation was O(n × m): for each entry in APP_CACHE it did a
 /// linear scan of `apps`. The new version builds a name→index HashMap first
 /// for O(1) lookups, making the whole thing O(n + m).
-fn get_recent_indices(apps: &[App], config: &crate::gui::Config) -> Vec<usize> {
+fn get_recent_indices(apps: &[App], config: &crate::theme::Config) -> Vec<usize> {
     let name_to_idx: HashMap<&str, usize> = apps.iter()
         .enumerate()
         .map(|(i, app)| (app.name.as_str(), i))
@@ -766,6 +840,47 @@ fn extract_terminal_command(exec_cmd: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// If the command's program is a relative path (e.g. `./bbhost`, as written by
+/// "create launcher" dialogs that don't record a working folder) and it doesn't
+/// exist under `dir`, look for it in a few likely folders, then do a small
+/// bounded search under $HOME. Returns the folder to run the command from.
+fn resolve_relative_program(exec: &str, dir: &Path, extra: &[PathBuf]) -> Option<PathBuf> {
+    let prog = exec.split_whitespace()
+        .find(|t| *t != "env" && !(t.contains('=') && !t.contains('/') && !t.starts_with('\'')))?
+        .trim_matches('\'');
+    if prog.starts_with('/') { return None; }
+    if !prog.contains('/') && find_in_path(prog) { return None; }
+    let rel = Path::new(prog.strip_prefix("./").unwrap_or(prog));
+    if dir.join(rel).exists() { return None; }
+
+    let home = PathBuf::from(std::env::var("HOME").ok()?);
+    let mut cands: Vec<PathBuf> = extra.to_vec();
+    cands.extend(desktop_dir());
+    cands.push(home.clone());
+    for c in &cands {
+        if c.join(rel).is_file() { return Some(c.clone()); }
+    }
+    // Breadth-first, visible folders only, depth <= 4, capped.
+    let mut level = vec![home];
+    let mut seen = 0usize;
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for d in &level {
+            let Ok(rd) = fs::read_dir(d) else { continue };
+            for e in rd.filter_map(Result::ok) {
+                seen += 1;
+                if seen > 30_000 { return None; }
+                let p = e.path();
+                if e.file_name().to_string_lossy().starts_with('.') || !p.is_dir() { continue; }
+                if p.join(rel).is_file() { return Some(p); }
+                next.push(p);
+            }
+        }
+        level = next;
+    }
+    None
+}
+
 fn launch_app(
     app_name: &str,
     exec_cmd: &str,
@@ -773,6 +888,19 @@ fn launch_app(
     options: &Option<AppLaunchOptions>,
     enable_recent_apps: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Re-read the .desktop file now so a stale cached command never wins.
+    let fresh = get_desktop_entries().into_iter().find(|e| e.name == app_name);
+    let source_dir = fresh.as_ref().and_then(|e| e.source.parent().map(Path::to_path_buf));
+    let exec_owned = fresh.as_ref().map(|e| e.exec.clone()).unwrap_or_else(|| exec_cmd.to_string());
+    let exec_cmd: &str = &exec_owned;
+    let desktop_dir = fresh.and_then(|e| e.work_dir)
+        .or_else(|| WORK_DIRS.lock().ok().and_then(|m| m.get(app_name).cloned()))
+        .filter(|d| Path::new(d).is_dir());
+
+    if let Ok(mut cache) = APP_CACHE.lock() {
+        // Overwrite stale cached command (cache_app_metadata only fills blanks).
+        get_or_create_entry(&mut cache, app_name).exec_command = Some(exec_cmd.to_string());
+    }
     cache_app_metadata(app_name, exec_cmd, icon_path);
     if enable_recent_apps { update_recent_apps(app_name, true)?; }
 
@@ -780,7 +908,7 @@ fn launch_app(
         .map(PathBuf::from)
         .map_err(|_| "No home directory")?;
 
-    let (cmd, dir) = match options {
+    let (cmd, dir_ref) = match options {
         Some(opts) => {
             let command = match &opts.custom_command {
                 Some(c) if c.trim() == "%command%"     => exec_cmd.to_string(),
@@ -792,11 +920,22 @@ fn launch_app(
                 None => exec_cmd.to_string(),
             };
             let dir = opts.working_directory.as_deref()
+                .or(desktop_dir.as_deref())
                 .unwrap_or_else(|| home_dir.to_str().unwrap_or(""));
             (command, dir)
         }
-        None => (exec_cmd.to_string(), home_dir.to_str().unwrap_or("")),
+        None => (exec_cmd.to_string(), desktop_dir.as_deref().unwrap_or_else(|| home_dir.to_str().unwrap_or(""))),
     };
+
+    let mut dir: String = dir_ref.to_string();
+    if let Some(found) = resolve_relative_program(exec_cmd, Path::new(&dir), &source_dir.into_iter().collect::<Vec<_>>()) {
+        dir = found.to_string_lossy().into_owned();
+        // Remember it so later launches skip the search (shows up as -w <dir>).
+        let mut o = options.clone().unwrap_or_default();
+        o.working_directory = Some(dir.clone());
+        let _ = update_launch_options(app_name, o);
+    }
+    let dir: &str = &dir;
 
     let try_launch = |command_str: &str| -> Result<(), std::io::Error> {
         let mut command = Command::new("sh");
@@ -804,11 +943,20 @@ fn launch_app(
         if let Some(opts) = options {
             for (key, value) in &opts.environment_vars { command.env(key, value); }
         }
-        let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Own process group so the app survives the launcher closing.
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let errlog = crate::paths::cache_home_dir().join("tusk-launcher/launch-stderr.log");
+        let _ = fs::create_dir_all(errlog.parent().unwrap());
+        let err_stdio = fs::OpenOptions::new().create(true).append(true).open(&errlog)
+            .map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+        log_launch(&format!("[{}] launching: {} (dir: {})", app_name, command_str, dir));
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(err_stdio).spawn()?;
+        std::thread::sleep(std::time::Duration::from_millis(300));
         match child.try_wait() {
-            Ok(Some(status)) if !status.success() =>
-                Err(std::io::Error::new(std::io::ErrorKind::Other, "Process exited with error")),
+            Ok(Some(status)) if !status.success() => {
+                log_launch(&format!("[{}] exited early with {}", app_name, status));
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "Process exited with error"))
+            }
             Ok(Some(_)) | Ok(None) => Ok(()),
             Err(e) => Err(e),
         }
@@ -820,18 +968,6 @@ fn launch_app(
                 if let Some(custom_cmd) = &opts.custom_command { return try_launch(custom_cmd); }
             }
             Err(std::io::Error::new(std::io::ErrorKind::Other, "Custom command fallback not available"))
-        })
-        .or_else(|_| {
-            if let Some((_, _, Some(terminal_cmd))) = get_cached_data(app_name) {
-                return try_launch(&terminal_cmd);
-            }
-            Err(std::io::Error::new(std::io::ErrorKind::Other, "Cached terminal command not available"))
-        })
-        .or_else(|_| {
-            if let Some(terminal_cmd) = extract_terminal_command(exec_cmd) {
-                return try_launch(&terminal_cmd);
-            }
-            Err(std::io::Error::new(std::io::ErrorKind::Other, "All launch attempts failed"))
         })
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }
@@ -876,7 +1012,7 @@ pub struct AppLauncher {
     /// Indices into `apps` – avoids cloning strings on every query change.
     results:        Vec<usize>,
     quit:           bool,
-    config:         crate::gui::Config,
+    config:         crate::theme::Config,
     launch_options: HashMap<String, AppLaunchOptions>,
     /// Receives fresh apps from the background filesystem scan.
     pending_scan:   Arc<Mutex<Option<Vec<App>>>>,
@@ -884,7 +1020,7 @@ pub struct AppLauncher {
 
 impl Default for AppLauncher {
     fn default() -> Self {
-        let config = crate::gui::Config::default();
+        let config = crate::theme::Config::default();
 
         // Show cached apps immediately so the launcher is usable at once.
         let apps = get_all_cached_apps();
@@ -904,6 +1040,7 @@ impl Default for AppLauncher {
             thread::spawn(move || {
                 let mut fresh: Vec<App> = get_desktop_entries()
                     .into_iter()
+                    .map(|e| (e.name, e.exec, e.icon))
                     .chain(get_steam_entries())
                     .map(|(name, exec, icon)| App::new(name, exec, icon))
                     .collect();
@@ -934,29 +1071,35 @@ impl AppLauncher {
 
         let Some(fresh) = fresh else { return };
 
-        // Merge: only append entries not already in self.apps.
-        // Collect into owned Strings so the borrow on self.apps ends before we push.
+        // Anything cached but not found by the scan has been uninstalled.
+        // (An empty scan is treated as a failed scan, never as "nothing installed".)
+        if !fresh.is_empty() {
+            let installed: HashSet<String> = fresh.iter().map(|a| a.name.clone()).collect();
+            self.apps.retain(|a| installed.contains(&a.name));
+            prune_cache(&installed);
+        }
+
+        // Merge: append new entries; refresh the command of known ones, since
+        // a cached command can be stale and the .desktop file is authoritative.
         let existing: HashSet<String> = self.apps.iter().map(|a| a.name.clone()).collect();
-        let had_apps = !self.apps.is_empty();
         for app in fresh {
             if !existing.contains(&app.name) {
                 self.apps.push(app);
+            } else if let Some(old) = self.apps.iter_mut().find(|a| a.name == app.name) {
+                old.exec = app.exec;
+                if !app.icon.is_empty() { old.icon = app.icon; }
             }
         }
 
-        // If we didn't have any apps before (cold start with empty cache), also
-        // write a fresh snapshot of the metadata so the cache is populated.
-        // Refresh the result list to pick up newly added entries.
-        if !had_apps || !self.query.is_empty() {
-            let q = self.query.to_lowercase();
-            self.results = if q.is_empty() && self.config.enable_recent_apps {
-                get_recent_indices(&self.apps, &self.config)
-            } else if !q.is_empty() {
-                search_apps(&q, &self.apps, self.config.max_search_results)
-            } else {
-                Vec::new()
-            };
-        }
+        // Indices into `apps` may have shifted: always rebuild the result list.
+        let q = self.query.to_lowercase();
+        self.results = if q.is_empty() && self.config.enable_recent_apps {
+            get_recent_indices(&self.apps, &self.config)
+        } else if !q.is_empty() {
+            search_apps(&q, &self.apps, self.config.max_search_results)
+        } else {
+            Vec::new()
+        };
     }
 
     fn launch_first_result(&mut self) {
@@ -1059,5 +1202,54 @@ impl crate::gui::AppInterface for AppLauncher {
             }
             result.trim().to_string()
         }).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod desktop_entry_tests {
+    use super::*;
+
+    fn parse(body: &str) -> Option<DesktopEntry> {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let p = std::env::temp_dir().join(format!("tusk_test_{}_{}.desktop", std::process::id(), n));
+        fs::write(&p, body).unwrap();
+        let r = parse_desktop_entry(&p);
+        let _ = fs::remove_file(&p);
+        r
+    }
+
+    #[test]
+    fn quoted_exec_and_path() {
+        let e = parse("[Desktop Entry]\nType=Application\nName=My App\nPath=/tmp\nExec=\"/opt/My App/run.sh\" --flag %U\n[Desktop Action x]\nExec=other\n").unwrap();
+        assert_eq!(e.exec, "'/opt/My App/run.sh' --flag");
+        assert_eq!(e.work_dir.as_deref(), Some("/tmp"));
+    }
+
+    #[test]
+    fn env_prefix_and_quoted_args() {
+        let e = parse("[Desktop Entry]\nName=W\nExec=env WINEPREFIX=\"/home/u/my prefix\" wine \"C:/a b.lnk\"\n").unwrap();
+        assert_eq!(e.exec, "env 'WINEPREFIX=/home/u/my prefix' wine 'C:/a b.lnk'");
+    }
+
+    #[test]
+    fn link_type() {
+        let e = parse("[Desktop Entry]\nType=Link\nName=L\nURL=file:///tmp/x\n").unwrap();
+        assert_eq!(e.exec, "xdg-open file:///tmp/x");
+    }
+
+    #[test]
+    fn finds_relative_program_dir() {
+        let home = std::env::temp_dir().join(format!("tusk_home_{}", std::process::id()));
+        let game = home.join("Games/bb");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("bbhost"), "#!/bin/sh\n").unwrap();
+        unsafe { std::env::set_var("HOME", &home); }
+        let found = resolve_relative_program(
+            "SDL_VIDEODRIVER=wayland SDL_VIDEO_DRIVER=wayland ./bbhost", &home, &[]);
+        assert_eq!(found, Some(game));
+        assert_eq!(resolve_relative_program("/bin/sh", &home, &[]), None);
+        assert_eq!(resolve_relative_program("sh -c x", &home, &[]), None);
+        let _ = fs::remove_dir_all(&home);
     }
 }

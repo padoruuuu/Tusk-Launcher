@@ -42,3 +42,12 @@ pub fn place_config_file(relative: &str) -> std::io::Result<PathBuf> {
 fn home() -> PathBuf {
     PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()))
 }
+
+/// Returns `$XDG_CACHE_HOME` if set and absolute, otherwise `$HOME/.cache`.
+pub fn cache_home_dir() -> PathBuf {
+    env::var("XDG_CACHE_HOME")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(".cache"))
+}

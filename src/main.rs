@@ -1,9 +1,12 @@
 mod system;
 mod app_launcher;
+mod theme;
+mod draw;
+mod icons;
 mod gui;
+mod shell;
 mod sni;
 mod paths;
-mod icon_gpu;
 mod svg_raster;
 
 use std::{
@@ -12,7 +15,7 @@ use std::{
     process,
     thread,
 };
-use crate::gui::{EframeGui, load_theme};
+use crate::theme::load_theme;
 use crate::system::get_current_time;
 
 const PORT: u16 = 42069;
@@ -56,7 +59,7 @@ fn main() {
     println!("Current time: {}", get_current_time(&theme.get_config()));
 
     let app = Box::new(app_launcher::AppLauncher::default());
-    if let Err(e) = EframeGui::run(app) {
+    if let Err(e) = shell::run(app, theme) {
         eprintln!("Error running GUI: {}", e);
         process::exit(1);
     }

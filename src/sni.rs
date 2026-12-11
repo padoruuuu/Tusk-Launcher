@@ -54,7 +54,7 @@ use std::time::Duration;
 use zbus::blocking::connection::Builder as ConnectionBuilder;
 use zbus::blocking::Connection;
 use zbus::interface;
-use crate::gui::Config;
+use crate::theme::Config;
 
 // ============================================================================
 // Constants
@@ -67,6 +67,7 @@ const SNI_INTERFACES: &[&str] = &[
     "org.kde.StatusNotifierItem",
     "org.ayatana.AppIndicator",
     "org.freedesktop.StatusNotifierItem",
+    "org.ayatana.NotificationItem",
 ];
 
 const SNI_PATHS: &[&str] = &[
@@ -84,41 +85,30 @@ const WATCHER_NAMES: &[&str] = &[
 // ============================================================================
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum TrayCategory {
-    #[default] ApplicationStatus,
-    Communications,
-    SystemServices,
-    Hardware,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TrayStatus { #[default] Active, Passive, NeedsAttention }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ToggleType { #[default] None, Checkmark, Radio }
 
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct MenuItem {
     pub id:           i32,
     pub label:        String,
     pub enabled:      bool,
-    pub visible:      bool,
     pub is_separator: bool,
-    pub icon_name:    Option<String>,
     pub toggle_type:  ToggleType,
     pub toggle_state: i32,
     pub children:     Vec<MenuItem>,
 }
 
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct TrayIcon {
     pub id:              String,
     pub bus_name:        String,
     pub obj_path:        String,
-    pub category:        TrayCategory,
+    /// Well-known name the item registered under (if any), so we can drop the
+    /// item when that name is released even though the connection lives on.
+    pub alias:           String,
 
     pub icon_rgba:       Vec<u8>,
     pub icon_w:          u32,
@@ -131,16 +121,10 @@ pub struct TrayIcon {
     pub attention_icon_h:     u32,
     pub attention_icon_name:  Option<String>,
 
-    pub overlay_icon_rgba: Vec<u8>,
-    pub overlay_icon_w:    u32,
-    pub overlay_icon_h:    u32,
-    pub overlay_icon_name: Option<String>,
-
     pub status:       TrayStatus,
     pub item_is_menu: bool,
 
     pub tooltip_title: String,
-    pub tooltip_body:  String,
 
     pub menu_path:     Option<String>,
     pub menu_items:    Vec<MenuItem>,
@@ -153,16 +137,29 @@ pub struct TrayIcon {
 
 pub type TrayItems = Arc<Mutex<Vec<TrayIcon>>>;
 
-#[allow(dead_code)]
+/// Called whenever tray state changes so the GUI can redraw. Without this the
+/// strip only updated when some unrelated input event happened to repaint it.
+static REPAINT: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+pub fn set_repaint_hook<F: Fn() + Send + Sync + 'static>(f: F) {
+    if let Ok(mut g) = REPAINT.lock() { *g = Some(Arc::new(f)); }
+}
+
+fn notify() {
+    let hook = REPAINT.lock().ok().and_then(|g| g.clone());
+    if let Some(h) = hook { h(); }
+}
+
+/// Services currently registered through our watcher.
+static REGISTERED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 pub enum SniAction {
     Activate          { bus_name: String, obj_path: String },
-    SecondaryActivate { bus_name: String, obj_path: String },
     ContextMenu       { bus_name: String, obj_path: String, x: i32, y: i32 },
     Scroll            { bus_name: String, obj_path: String, delta: i32, orientation: String },
     MenuAboutToShow   { bus_name: String, menu_path: String },
     MenuEvent         { bus_name: String, menu_path: String, item_id: i32 },
     FetchMenu         { bus_name: String, menu_path: String, service_id: String },
-    RefreshMenu       { bus_name: String, menu_path: String, service_id: String },
 }
 
 pub struct SniHost {
@@ -191,11 +188,6 @@ impl SniHost {
 
     pub fn activate(&self, bus_name: &str, obj_path: &str) {
         self.send(SniAction::Activate { bus_name: bus_name.into(), obj_path: obj_path.into() });
-    }
-
-    #[allow(dead_code)]
-    pub fn secondary_activate(&self, bus_name: &str, obj_path: &str) {
-        self.send(SniAction::SecondaryActivate { bus_name: bus_name.into(), obj_path: obj_path.into() });
     }
 
     pub fn fetch_menu(&self, bus_name: &str, menu_path: &str, service_id: &str) {
@@ -231,7 +223,6 @@ impl SniHost {
 
 struct Watcher {
     items:      TrayItems,
-    registered: Mutex<Vec<String>>,
     /// Blocking connections used for the background fetch thread spawned
     /// below — separate from the `&zbus::Connection` the macro injects
     /// (that one's only used here for the signal emission, which has to
@@ -270,7 +261,7 @@ impl Watcher {
         };
 
         {
-            let mut reg = self.registered.lock().unwrap();
+            let mut reg = REGISTERED.lock().unwrap();
             if reg.contains(&full) { return; }
             reg.push(full.clone());
         }
@@ -281,13 +272,19 @@ impl Watcher {
 
         let items      = Arc::clone(&self.items);
         let conns      = self.conns.clone();
-        thread::spawn(move || { fetch_and_watch(&conns, &full, items); });
+        thread::spawn(move || {
+            // Apps often register a moment before their item is fully
+            // exported; retry with backoff instead of giving up once.
+            if !probe_service(&conns, &full, items) {
+                if let Ok(mut r) = REGISTERED.lock() { r.retain(|s| s != &full); }
+            }
+        });
     }
 
     async fn register_status_notifier_host(&self, _service: String) {}
 
     #[zbus(property)] fn registered_status_notifier_items(&self) -> Vec<String> {
-        self.registered.lock().unwrap().clone()
+        REGISTERED.lock().unwrap().clone()
     }
     #[zbus(property)] fn is_status_notifier_host_registered(&self) -> bool { true }
     #[zbus(property)] fn protocol_version(&self) -> i32 { 0 }
@@ -402,12 +399,16 @@ fn run_watcher(items: TrayItems, action_rx: mpsc::Receiver<SniAction>) -> zbus::
         }
     }
 
+    // Global listener for item/menu change signals (replaces per-item threads).
+    start_signal_listener(&conns, Arc::clone(&items));
+
     // Watch for bus names appearing/vanishing.
     {
         let dbus = zbus::blocking::fdo::DBusProxy::new(&conns.fetch)?;
         let iter = dbus.receive_name_owner_changed()?;
         let items_w = Arc::clone(&items);
         let conns_w = conns.clone();
+        let wconn   = watcher_conn.clone();
         thread::spawn(move || {
             for sig in iter {
                 let Ok(args) = sig.args() else { continue };
@@ -419,7 +420,38 @@ fn run_watcher(items: TrayItems, action_rx: mpsc::Receiver<SniAction>) -> zbus::
                     }
                 } else {
                     let prefix = format!("{name}/");
-                    items_w.lock().unwrap().retain(|i| i.bus_name != name && !i.id.starts_with(&prefix));
+                    let mut gone_aliases: Vec<String> = Vec::new();
+                    let removed = {
+                        let mut locked = items_w.lock().unwrap();
+                        let before = locked.len();
+                        locked.retain(|i| {
+                            let hit = i.bus_name == name || i.alias == name || i.id.starts_with(&prefix);
+                            if hit && !i.alias.is_empty() { gone_aliases.push(i.alias.clone()); }
+                            !hit
+                        });
+                        before != locked.len()
+                    };
+                    // Forget the registration so a restarted app can register again.
+                    let mut dropped: Vec<String> = Vec::new();
+                    if let Ok(mut reg) = REGISTERED.lock() {
+                        reg.retain(|s| {
+                            let hit = *s == name || s.starts_with(&prefix)
+                                || gone_aliases.iter().any(|a| s.starts_with(&format!("{a}/")));
+                            if hit { dropped.push(s.clone()); }
+                            !hit
+                        });
+                    }
+                    if let Some(wc) = &wconn {
+                        for svc in dropped {
+                            if let Ok(ctx) = zbus::object_server::SignalEmitter::new(wc.inner(), "/StatusNotifierWatcher") {
+                                wc.inner().executor().spawn(
+                                    async move { let _ = Watcher::status_notifier_item_unregistered(&ctx, &svc).await; },
+                                    "sni-item-unregistered",
+                                ).detach();
+                            }
+                        }
+                    }
+                    if removed { notify(); }
                 }
             }
         });
@@ -441,12 +473,6 @@ fn handle_action(conn: &Connection, action: SniAction, items: TrayItems) {
             let _ = conn.call_method(
                 Some(bus_name.as_str()), obj_path.as_str(),
                 Some("org.kde.StatusNotifierItem"), "Activate", &(0i32, 0i32),
-            );
-        }
-        SniAction::SecondaryActivate { bus_name, obj_path } => {
-            let _ = conn.call_method(
-                Some(bus_name.as_str()), obj_path.as_str(),
-                Some("org.kde.StatusNotifierItem"), "SecondaryActivate", &(0i32, 0i32),
             );
         }
         SniAction::ContextMenu { bus_name, obj_path, x, y } => {
@@ -478,8 +504,7 @@ fn handle_action(conn: &Connection, action: SniAction, items: TrayItems) {
                 &(item_id, "clicked", &data, ts),
             );
         }
-        SniAction::FetchMenu { bus_name, menu_path, service_id }
-        | SniAction::RefreshMenu { bus_name, menu_path, service_id } => {
+        SniAction::FetchMenu { bus_name, menu_path, service_id } => {
             let items2 = Arc::clone(&items);
             let conn2  = conn.clone();
             thread::spawn(move || {
@@ -499,7 +524,7 @@ fn handle_action(conn: &Connection, action: SniAction, items: TrayItems) {
 /// call within it.
 fn try_become_watcher(items: TrayItems, conns: Conns) -> Option<Connection> {
     with_deadline(T_FETCH, move || {
-        let watcher = Watcher { items, registered: Mutex::new(Vec::new()), conns };
+        let watcher = Watcher { items, conns };
         let conn = ConnectionBuilder::session().ok()?
             .name("org.kde.StatusNotifierWatcher").ok()?
             .serve_at("/StatusNotifierWatcher", watcher).ok()?
@@ -542,28 +567,32 @@ fn err_is_unknown_object(e: &zbus::Error) -> bool {
         || (s.contains("no such interface") && s.contains("DBus.Properties"))
 }
 
+/// Interface/node attributes may use either quote style depending on the
+/// D-Bus library that generated the XML.
+fn xml_has_interface(xml: &str, name: &str) -> bool {
+    xml.contains(&format!("<interface name=\"{name}\""))
+        || xml.contains(&format!("<interface name='{name}'"))
+}
+
 fn xml_has_sni_interface(xml: &str) -> bool {
-    xml.contains("<interface name=\"org.kde.StatusNotifierItem\"")
-        || xml.contains("<interface name=\"org.ayatana.AppIndicator\"")
-        || xml.contains("<interface name=\"org.freedesktop.StatusNotifierItem\"")
+    SNI_INTERFACES.iter().any(|n| xml_has_interface(xml, n))
 }
 
 fn xml_has_properties_interface(xml: &str) -> bool {
-    xml.contains("<interface name=\"org.freedesktop.DBus.Properties\"")
+    xml_has_interface(xml, "org.freedesktop.DBus.Properties")
 }
 
 fn xml_child_names(xml: &str) -> Vec<String> {
     let mut names = Vec::new();
-    for line in xml.lines() {
-        let line = line.trim();
-        if !line.starts_with("<node name=") { continue; }
-        if let Some(s) = line.find('"') {
-            let rest = &line[s + 1..];
-            if let Some(e) = rest.find('"') {
-                let name = &rest[..e];
-                if !name.is_empty() && name != "/" { names.push(name.to_string()); }
-            }
-        }
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<node name=") {
+        rest = &rest[pos + "<node name=".len()..];
+        let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
+        let inner = &rest[1..];
+        let Some(end) = inner.find(q) else { break };
+        let name = &inner[..end];
+        if !name.is_empty() && !name.starts_with('/') { names.push(name.to_string()); }
+        rest = &inner[end..];
     }
     names
 }
@@ -594,11 +623,11 @@ fn scan_one_bus_name(conns: &Conns, bus_name: &str, items: TrayItems) {
     if let Some(xml) = introspect_xml(conns, bus_name, "/org/ayatana/NotificationItem") {
         if xml_has_sni_interface(&xml) {
             let svc = format!("{bus_name}/org/ayatana/NotificationItem");
-            if fetch_and_watch(conns, &svc, Arc::clone(&items)) { found_any = true; }
+            if fetch_and_watch(conns, &svc, "", Arc::clone(&items)) { found_any = true; }
         }
         for child in xml_child_names(&xml) {
             let svc = format!("{bus_name}/org/ayatana/NotificationItem/{child}");
-            if fetch_and_watch(conns, &svc, Arc::clone(&items)) { found_any = true; }
+            if fetch_and_watch(conns, &svc, "", Arc::clone(&items)) { found_any = true; }
         }
     }
 
@@ -611,7 +640,7 @@ fn scan_one_bus_name(conns: &Conns, bus_name: &str, items: TrayItems) {
         };
         if should_probe {
             let svc = format!("{bus_name}{path}");
-            if fetch_and_watch(conns, &svc, Arc::clone(&items)) { found_any = true; }
+            if fetch_and_watch(conns, &svc, "", Arc::clone(&items)) { found_any = true; }
         }
     }
 
@@ -619,7 +648,7 @@ fn scan_one_bus_name(conns: &Conns, bus_name: &str, items: TrayItems) {
     if !found_any {
         if let Some(found_path) = introspect_find_sni_path(conns, bus_name) {
             let svc = format!("{bus_name}{found_path}");
-            fetch_and_watch(conns, &svc, Arc::clone(&items));
+            fetch_and_watch(conns, &svc, "", Arc::clone(&items));
         }
     }
 }
@@ -666,118 +695,132 @@ fn introspect_find_sni_path(conns: &Conns, bus_name: &str) -> Option<String> {
     None
 }
 
-fn probe_service(conns: &Conns, service: &str, items: TrayItems) {
+/// Probe a registered service, retrying with backoff: an app can register
+/// before it has finished exporting its item or filling in its properties.
+fn probe_service(conns: &Conns, service: &str, items: TrayItems) -> bool {
+    for delay_ms in [0u64, 500, 1500, 3500, 7000] {
+        if delay_ms > 0 { thread::sleep(Duration::from_millis(delay_ms)); }
+        if probe_service_once(conns, service, Arc::clone(&items)) { return true; }
+    }
+    false
+}
+
+fn probe_service_once(conns: &Conns, service: &str, items: TrayItems) -> bool {
     let (bus_name, obj_path) = split_service(service);
+    let alias = if bus_name.starts_with(':') { String::new() } else { bus_name.to_string() };
     let unique = if bus_name.starts_with(':') {
         bus_name.to_string()
     } else {
-        match resolve_unique_name(conns, bus_name) { Some(u) => u, None => return }
+        match resolve_unique_name(conns, bus_name) { Some(u) => u, None => return false }
     };
     let canonical = format!("{unique}{obj_path}");
 
-    // `fetch_and_watch` here can chain several individually-timed calls
-    // (introspect, GetAll with fallbacks, per-property fallback); the
-    // original capped that whole sequence at T_FETCH, not just each call
-    // within it. `with_deadline` restores that.
-    let (c, i, svc) = (conns.clone(), Arc::clone(&items), canonical);
-    let ok = with_deadline(T_FETCH, move || fetch_and_watch(&c, &svc, i)).unwrap_or(false);
+    // The whole sequence of calls is capped at T_FETCH, not just each call.
+    let (c, i, svc, al) = (conns.clone(), Arc::clone(&items), canonical, alias.clone());
+    let ok = with_deadline(T_FETCH, move || fetch_and_watch(&c, &svc, &al, i)).unwrap_or(false);
+    if ok { return true; }
 
-    if !ok {
-        if let Some(p) = introspect_find_sni_path(conns, &unique) {
-            let found = format!("{unique}{p}");
-            let (c, i) = (conns.clone(), Arc::clone(&items));
-            let _ = with_deadline(T_FETCH, move || fetch_and_watch(&c, &found, i));
-        }
+    if let Some(p) = introspect_find_sni_path(conns, &unique) {
+        let found = format!("{unique}{p}");
+        let (c, i) = (conns.clone(), Arc::clone(&items));
+        return with_deadline(T_FETCH, move || fetch_and_watch(&c, &found, &alias, i)).unwrap_or(false);
     }
+    false
 }
 
 // ============================================================================
 // Icon fetching + per-item signal watcher
 // ============================================================================
 
-fn fetch_and_watch(conns: &Conns, service: &str, items: TrayItems) -> bool {
-    if fetch_icon(conns, service, Arc::clone(&items)) {
-        let (c, items2, svc) = (conns.clone(), Arc::clone(&items), service.to_string());
-        thread::spawn(move || { watch_sni_signals(&c, &svc, items2); });
-        true
-    } else {
-        false
-    }
+fn fetch_and_watch(conns: &Conns, service: &str, alias: &str, items: TrayItems) -> bool {
+    fetch_icon(conns, service, alias, items)
 }
 
-/// Kind of signal a watcher thread was set up for — replaces the tagged
-/// `(u8, ...)` stream-merge from the old `futures::stream::select` version:
-/// each kind now gets its own thread blocking-iterating its own match rule,
-/// so there's no merging to do, just a per-kind reaction.
-#[derive(Clone, Copy, PartialEq)]
-enum SignalKind { Item, PropertiesChanged, MenuLayoutUpdated }
+enum Refresh { Icon(String), Menu(String) }
 
-fn watch_sni_signals(conns: &Conns, service: &str, items: TrayItems) {
-    let (bus_name, _) = split_service(service);
+/// One listener for every item: signals always carry the sender's unique
+/// name, so a handful of match rules (no per-item threads, no leaks when
+/// items vanish) is enough. Bursts are coalesced before refetching.
+fn start_signal_listener(conns: &Conns, items: TrayItems) {
+    use zbus::message::Type;
+    let (tx, rx) = mpsc::channel::<Refresh>();
 
-    let make_rule = |iface: &'static str, member: Option<&'static str>| {
-        zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender(bus_name).ok()
-            .and_then(|b| b.interface(iface).ok())
-            .and_then(|b| match member { None => Some(b), Some(m) => b.member(m).ok() })
-            .map(|b| b.build())
-    };
-
-    // One thread per signal source. `org.kde.StatusNotifierItem` and
-    // `org.ayatana.AppIndicator` aren't filtered to one member (several
-    // `New*` signals matter), so those two threads check the member name
-    // themselves; `PropertiesChanged`/`LayoutUpdated` are filtered at the
-    // match-rule level already, so their threads know their own kind
-    // without inspecting each message.
-    let mut spawned_any = false;
-    for (iface, member, kind) in [
-        ("org.kde.StatusNotifierItem",        None,                        SignalKind::Item),
-        ("org.ayatana.AppIndicator",          None,                        SignalKind::Item),
-        ("org.freedesktop.DBus.Properties",   Some("PropertiesChanged"),   SignalKind::PropertiesChanged),
-        ("com.canonical.dbusmenu",            Some("LayoutUpdated"),       SignalKind::MenuLayoutUpdated),
-    ] {
-        let Some(rule) = make_rule(iface, member) else { continue };
-        let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &conns.fetch, None) else { continue };
-        let (c, i, svc) = (conns.clone(), Arc::clone(&items), service.to_string());
-        thread::spawn(move || { run_signal_watcher(iter, kind, &c, &svc, i); });
-        spawned_any = true;
+    // (rule, is_menu)
+    let mut rules: Vec<(zbus::MatchRule<'static>, bool)> = Vec::new();
+    for iface in SNI_INTERFACES {
+        if let Ok(b) = zbus::MatchRule::builder().msg_type(Type::Signal).interface(*iface) {
+            rules.push((b.build(), false));
+        }
+        let props = zbus::MatchRule::builder().msg_type(Type::Signal)
+            .interface("org.freedesktop.DBus.Properties").ok()
+            .and_then(|b| b.member("PropertiesChanged").ok())
+            .and_then(|b| b.arg(0, *iface).ok());
+        if let Some(b) = props { rules.push((b.build(), false)); }
     }
-    let _ = spawned_any;
-}
+    for member in ["LayoutUpdated", "ItemsPropertiesUpdated"] {
+        let r = zbus::MatchRule::builder().msg_type(Type::Signal)
+            .interface("com.canonical.dbusmenu").ok()
+            .and_then(|b| b.member(member).ok());
+        if let Some(b) = r { rules.push((b.build(), true)); }
+    }
 
-fn run_signal_watcher(iter: zbus::blocking::MessageIterator, kind: SignalKind, conns: &Conns, service: &str, items: TrayItems) {
-    const ICON_MEMBERS: &[&str] = &[
-        "NewIcon", "NewOverlayIcon", "NewAttentionIcon", "NewIconThemePath",
-        "NewStatus", "NewToolTip", "NewTitle", "NewLabel", "PropertiesChanged",
-    ];
+    for (rule, is_menu) in rules {
+        let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &conns.fetch, Some(256)) else { continue };
+        let (tx, items) = (tx.clone(), Arc::clone(&items));
+        thread::spawn(move || {
+            for msg in iter {
+                let Ok(msg) = msg else { continue };
+                let hdr = msg.header();
+                let Some(sender) = hdr.sender().map(|s| s.to_string()) else { continue };
+                let path   = hdr.path().map(|p| p.to_string()).unwrap_or_default();
+                let member = hdr.member().map(|m| m.to_string()).unwrap_or_default();
+                // Item-interface signals: only the New* family matters.
+                if !is_menu && member != "PropertiesChanged" && !member.starts_with("New") { continue; }
 
-    for msg in iter {
-        let Ok(msg) = msg else { continue };
+                let target = {
+                    let locked = items.lock().unwrap();
+                    let mut mine = locked.iter().filter(|i| i.bus_name == sender);
+                    if is_menu {
+                        mine.find(|i| i.menu_loaded && i.menu_path.as_deref() == Some(path.as_str()))
+                            .map(|i| i.id.clone())
+                    } else {
+                        let all: Vec<&TrayIcon> = mine.collect();
+                        all.iter().find(|i| i.obj_path == path).or_else(|| all.first()).map(|i| i.id.clone())
+                    }
+                };
+                if let Some(id) = target {
+                    let _ = tx.send(if is_menu { Refresh::Menu(id) } else { Refresh::Icon(id) });
+                }
+            }
+        });
+    }
+    drop(tx);
 
-        let is_icon = match kind {
-            SignalKind::PropertiesChanged => true,
-            SignalKind::MenuLayoutUpdated => false,
-            SignalKind::Item => msg.header().member()
-                .is_some_and(|m: &zbus::names::MemberName| ICON_MEMBERS.contains(&m.as_str())),
-        };
-        let is_menu = kind == SignalKind::MenuLayoutUpdated;
-
-        if is_icon { fetch_icon(conns, service, Arc::clone(&items)); }
-
-        if is_menu {
-            let menu_info = {
-                let locked = items.lock().unwrap();
-                locked.iter().find(|i| i.id == service)
-                    .and_then(|i| i.menu_loaded.then(|| {
-                        i.menu_path.as_ref().map(|p| (i.bus_name.clone(), p.clone()))
-                    })).flatten()
+    let (conns, items) = (conns.clone(), items);
+    thread::spawn(move || {
+        while let Ok(first) = rx.recv() {
+            let mut batch: Vec<(bool, String)> = Vec::new();
+            let mut add = |r: Refresh| {
+                let k = match r { Refresh::Icon(i) => (false, i), Refresh::Menu(i) => (true, i) };
+                if !batch.contains(&k) { batch.push(k); }
             };
-            if let Some((bus, path)) = menu_info {
-                fetch_menu_internal(&conns.fetch, &bus, &path, service, Arc::clone(&items));
+            add(first);
+            thread::sleep(Duration::from_millis(60));
+            while let Ok(n) = rx.try_recv() { add(n); }
+            for (is_menu, id) in batch {
+                let (c, i) = (conns.clone(), Arc::clone(&items));
+                thread::spawn(move || {
+                    if is_menu {
+                        let info = i.lock().unwrap().iter().find(|t| t.id == id)
+                            .and_then(|t| t.menu_path.clone().map(|p| (t.bus_name.clone(), p)));
+                        if let Some((bus, path)) = info { fetch_menu_internal(&c.fetch, &bus, &path, &id, i); }
+                    } else {
+                        fetch_icon(&c, &id, "", i);
+                    }
+                });
             }
         }
-    }
+    });
 }
 
 // ============================================================================
@@ -794,6 +837,13 @@ fn resolve_unique_name(conns: &Conns, name: &str) -> Option<String> {
     dbus.get_name_owner(name.try_into().ok()?).ok().map(|n| n.to_string())
 }
 
+/// Some items omit `Id` (or leave it empty) but are otherwise fine; accept
+/// anything that carries at least one icon/title property.
+fn looks_like_item(map: &PropMap) -> bool {
+    ["Id", "IconName", "IconPixmap", "AttentionIconName", "Title", "Category"]
+        .iter().any(|k| map.contains_key(*k))
+}
+
 /// Try GetAll with each known interface, then unfiltered, then no-args.
 /// Returns the first PropMap containing the mandatory "Id" key.
 fn fetch_props(conns: &Conns, bus: &str, path: &str) -> PropMap {
@@ -802,20 +852,20 @@ fn fetch_props(conns: &Conns, bus: &str, path: &str) -> PropMap {
             Some(bus), path, Some("org.freedesktop.DBus.Properties"), "GetAll", &(iface,),
         ) {
             let map: PropMap = m.body().deserialize().unwrap_or_default();
-            if map.contains_key("Id") { return map; }
+            if looks_like_item(&map) { return map; }
         }
     }
     if let Ok(m) = conns.fetch.call_method(
         Some(bus), path, Some("org.freedesktop.DBus.Properties"), "GetAll", &("",),
     ) {
         let map: PropMap = m.body().deserialize().unwrap_or_default();
-        if map.contains_key("Id") { return map; }
+        if looks_like_item(&map) { return map; }
     }
     if let Ok(m) = conns.fetch.call_method(
         Some(bus), path, Some("org.freedesktop.DBus.Properties"), "GetAll", &(),
     ) {
         let map: PropMap = m.body().deserialize().unwrap_or_default();
-        if map.contains_key("Id") { return map; }
+        if looks_like_item(&map) { return map; }
     }
     PropMap::new()
 }
@@ -831,26 +881,16 @@ fn fetch_props_individually(conns: &Conns, bus: &str, path: &str) -> PropMap {
     ];
 
     for iface in SNI_INTERFACES {
-        let id_msg = match conns.fetch.call_method(
-            Some(bus), path, Some("org.freedesktop.DBus.Properties"), "Get", &(iface, "Id"),
-        ) { Ok(m) => m, Err(_) => continue };
-
-        let id_val: zbus::zvariant::OwnedValue = match id_msg.body().deserialize() {
-            Ok(v) => v, Err(_) => continue,
-        };
-        let id_inner = match &*id_val {
-            Value::Value(v) => zbus::zvariant::OwnedValue::try_from(v.as_ref()).ok(),
-            _               => id_val.try_clone().ok(),
-        };
-        let id_str: Option<String> = id_inner.as_ref().and_then(|v| {
-            if let Value::Str(s) = &**v { Some(s.to_string()) } else { None }
+        // The interface exists if any of these basic properties can be read.
+        let reachable = ["Id", "IconName", "IconPixmap", "Title"].iter().any(|p| {
+            conns.fetch.call_method(
+                Some(bus), path, Some("org.freedesktop.DBus.Properties"), "Get", &(iface, *p),
+            ).is_ok()
         });
-        if id_str.as_deref().map_or(true, str::is_empty) { continue; }
+        if !reachable { continue; }
 
         let mut map = PropMap::new();
-        if let Some(val) = id_inner { map.insert("Id".into(), val); }
-
-        for prop in PROPS.iter().filter(|&&p| p != "Id") {
+        for prop in PROPS.iter() {
             let Ok(msg) = conns.fetch.call_method(
                 Some(bus), path, Some("org.freedesktop.DBus.Properties"), "Get", &(iface, prop),
             ) else { continue };
@@ -866,7 +906,7 @@ fn fetch_props_individually(conns: &Conns, bus: &str, path: &str) -> PropMap {
     PropMap::new()
 }
 
-fn fetch_icon(conns: &Conns, service: &str, items: TrayItems) -> bool {
+fn fetch_icon(conns: &Conns, service: &str, alias_in: &str, items: TrayItems) -> bool {
     let (bus_name, obj_path) = split_service(service);
     let effective_bus = if bus_name.starts_with(':') {
         bus_name.to_string()
@@ -874,6 +914,12 @@ fn fetch_icon(conns: &Conns, service: &str, items: TrayItems) -> bool {
         resolve_unique_name(conns, bus_name).unwrap_or_else(|| bus_name.to_string())
     };
     let bus = effective_bus.as_str();
+    let alias = if !alias_in.is_empty() { alias_in.to_string() }
+        else if !bus_name.starts_with(':') { bus_name.to_string() }
+        else { String::new() };
+    // One identity per (connection, path) however the item was discovered,
+    // so the watcher and the bus scan can't produce duplicate icons.
+    let canon = format!("{bus}{obj_path}");
 
     match try_introspect(conns, bus, obj_path) {
         Err(())       => return false,
@@ -885,46 +931,35 @@ fn fetch_icon(conns: &Conns, service: &str, items: TrayItems) -> bool {
     if all.is_empty() { all = fetch_props_individually(conns, bus, obj_path); }
     if all.is_empty() { return false; }
 
-    let id_str = match prop_str(&all, "Id").filter(|s| !s.is_empty()) {
-        Some(s) => s, None => return false,
-    };
+    let id_str = prop_str(&all, "Id").filter(|s| !s.is_empty())
+        .or_else(|| prop_str(&all, "Title").filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| canon.clone());
 
-    let category = match prop_str(&all, "Category").as_deref() {
-        Some("Communications") => TrayCategory::Communications,
-        Some("SystemServices") => TrayCategory::SystemServices,
-        Some("Hardware")       => TrayCategory::Hardware,
-        _                      => TrayCategory::ApplicationStatus,
-    };
     let status = match prop_str(&all, "Status").as_deref() {
         Some("Passive")        => TrayStatus::Passive,
         Some("NeedsAttention") => TrayStatus::NeedsAttention,
         _                      => TrayStatus::Active,
     };
-    let (tooltip_title, tooltip_body) = parse_tooltip(&all).unwrap_or_else(|| {
-        let title = prop_str(&all, "Title").filter(|s| !s.is_empty()).unwrap_or(id_str.clone());
-        (title, String::new())
+    let tooltip_title = parse_tooltip(&all).unwrap_or_else(|| {
+        prop_str(&all, "Title").filter(|s| !s.is_empty()).unwrap_or(id_str.clone())
     });
 
     let (icon_w, icon_h, icon_rgba)                               = unpack_pixmap(all.get("IconPixmap"));
     let (attention_icon_w, attention_icon_h, attention_icon_rgba) = unpack_pixmap(all.get("AttentionIconPixmap"));
-    let (overlay_icon_w, overlay_icon_h, overlay_icon_rgba)       = unpack_pixmap(all.get("OverlayIconPixmap"));
 
     let new_icon = TrayIcon {
-        id:       service.to_string(),
+        id:       canon.clone(),
         bus_name: bus.to_string(),
         obj_path: obj_path.to_string(),
-        category,
+        alias:    alias.clone(),
         icon_rgba, icon_w, icon_h,
         icon_name:            prop_str(&all, "IconName").filter(|s| !s.is_empty()),
         icon_theme_path:      prop_str(&all, "IconThemePath").filter(|s| !s.is_empty()),
         attention_icon_rgba, attention_icon_w, attention_icon_h,
         attention_icon_name:  prop_str(&all, "AttentionIconName").filter(|s| !s.is_empty()),
-        overlay_icon_rgba, overlay_icon_w, overlay_icon_h,
-        overlay_icon_name:    prop_str(&all, "OverlayIconName").filter(|s| !s.is_empty()),
         status,
         item_is_menu: prop_bool(&all, "ItemIsMenu"),
         tooltip_title,
-        tooltip_body,
         menu_path:     prop_obj_path(&all, "Menu"),
         menu_items:    Vec::new(),
         menu_revision: 0,
@@ -939,7 +974,9 @@ fn fetch_icon(conns: &Conns, service: &str, items: TrayItems) -> bool {
         let new_rev = if changed { existing.icon_rev.wrapping_add(1) } else { existing.icon_rev };
         let (menu_items, menu_revision, menu_loaded) =
             (existing.menu_items.clone(), existing.menu_revision, existing.menu_loaded);
+        let keep_alias = if new_icon.alias.is_empty() { existing.alias.clone() } else { new_icon.alias.clone() };
         *existing = new_icon;
+        existing.alias         = keep_alias;
         existing.icon_rev      = new_rev;
         existing.menu_items    = menu_items;
         existing.menu_revision = menu_revision;
@@ -947,6 +984,8 @@ fn fetch_icon(conns: &Conns, service: &str, items: TrayItems) -> bool {
     } else {
         locked.push(new_icon);
     }
+    drop(locked);
+    notify();
     true
 }
 
@@ -979,12 +1018,15 @@ fn fetch_menu_internal(
         icon.menu_revision = revision;
         icon.menu_loaded   = true;
     }
+    drop(locked);
+    notify();
 }
 
 fn mark_menu_loaded(items: &TrayItems, service_id: &str) {
     if let Some(icon) = items.lock().unwrap().iter_mut().find(|i| i.id == service_id) {
         icon.menu_loaded = true;
     }
+    notify();
 }
 
 fn parse_menu_items(children: &[zbus::zvariant::OwnedValue]) -> Vec<MenuItem> {
@@ -1020,9 +1062,7 @@ fn parse_menu_items(children: &[zbus::zvariant::OwnedValue]) -> Vec<MenuItem> {
             id,
             label:        prop("label").unwrap_or_default().replace('_', ""),
             enabled:      prop("enabled").map(|v| v != "false").unwrap_or(true),
-            visible,
             is_separator: prop("type").map(|t| t == "separator").unwrap_or(false),
-            icon_name:    prop("icon-name").filter(|s| !s.is_empty()),
             toggle_type:  match prop("toggle-type").as_deref() {
                 Some("checkmark") => ToggleType::Checkmark,
                 Some("radio")     => ToggleType::Radio,
@@ -1081,7 +1121,7 @@ fn prop_bool(map: &PropMap, key: &str) -> bool {
     }
 }
 
-fn parse_tooltip(map: &PropMap) -> Option<(String, String)> {
+fn parse_tooltip(map: &PropMap) -> Option<String> {
     use zbus::zvariant::Value;
     let raw = map.get("ToolTip")?;
     // Peel off variant wrapper if present, keeping a reference into raw.
@@ -1089,9 +1129,8 @@ fn parse_tooltip(map: &PropMap) -> Option<(String, String)> {
     let fields = match deref { Value::Structure(s) => s.fields(), _ => return None };
     if fields.len() < 4 { return None; }
     let title = match &fields[2] { Value::Str(s) => s.to_string(), _ => String::new() };
-    let body  = match &fields[3] { Value::Str(s) => s.to_string(), _ => String::new() };
-    if title.is_empty() && body.is_empty() { return None; }
-    Some((title, body))
+    if title.is_empty() { return None; }
+    Some(title)
 }
 
 fn parse_icon_pixmap(val: &zbus::zvariant::OwnedValue) -> Option<(u32, u32, Vec<u8>)> {
@@ -1122,7 +1161,7 @@ fn unpack_pixmap(val: Option<&zbus::zvariant::OwnedValue>) -> (u32, u32, Vec<u8>
     val.and_then(parse_icon_pixmap).unwrap_or((0, 0, Vec::new()))
 }
 
-/// Convert ARGB32 (big-endian, as spec'd by SNI) to RGBA (as expected by egui).
+/// Convert ARGB32 (big-endian, as spec'd by SNI) to RGBA (as expected by the painter).
 /// Called once per pixmap in `parse_icon_pixmap`; do NOT call again in the GUI.
 pub fn argb_to_rgba(argb: &[u8]) -> Vec<u8> {
     argb.chunks_exact(4).flat_map(|c| [c[1], c[2], c[3], c[0]]).collect()
@@ -1136,5 +1175,73 @@ fn split_service(service: &str) -> (&str, &str) {
     match service.find('/') {
         Some(pos) => (&service[..pos], &service[pos..]),
         None      => (service, "/StatusNotifierItem"),
+    }
+}
+
+#[cfg(test)]
+mod integration {
+    //! Needs a session bus + dbus-next: run via
+    //! `dbus-run-session -- cargo test sni_integration -- --ignored --nocapture`
+    //! with SNI_FAKE=/path/to/fake_sni.py.
+    use super::*;
+    use std::process::{Child, Command};
+
+    fn spawn(script: &str, mode: &str, id: &str) -> Child {
+        Command::new("python3").args([script, mode, id]).spawn().unwrap()
+    }
+    fn wait<F: Fn(&[TrayIcon]) -> bool>(items: &TrayItems, secs: u64, f: F) -> bool {
+        let end = std::time::Instant::now() + Duration::from_secs(secs);
+        while std::time::Instant::now() < end {
+            if f(&items.lock().unwrap()) { return true; }
+            thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+    fn ids(items: &TrayItems) -> Vec<String> {
+        items.lock().unwrap().iter().map(|i| i.tooltip_title.clone()).collect()
+    }
+
+    #[test]
+    #[ignore]
+    fn sni_integration() {
+        let script = std::env::var("SNI_FAKE").expect("SNI_FAKE");
+        let repaints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let r2 = Arc::clone(&repaints);
+        set_repaint_hook(move || { r2.fetch_add(1, std::sync::atomic::Ordering::SeqCst); });
+
+        // Item that exists before the watcher and never registers.
+        let mut pre = spawn(&script, "unregistered", "pre");
+        thread::sleep(Duration::from_millis(1500));
+
+        let items: TrayItems = Arc::new(Mutex::new(Vec::new()));
+        let (items_bg, (_tx, rx)) = (Arc::clone(&items), mpsc::channel::<SniAction>());
+        thread::spawn(move || { let _ = run_watcher(items_bg, rx); });
+
+        assert!(wait(&items, 8, |v| v.iter().any(|i| i.tooltip_title == "T-pre")), "pre-existing: {:?}", ids(&items));
+
+        let mut wk   = spawn(&script, "wellknown", "wk");
+        let mut path = spawn(&script, "path", "pa");
+        let mut late = spawn(&script, "late", "late");
+        let mut emit = spawn(&script, "emit", "emit");
+        assert!(wait(&items, 15, |v| v.len() == 5), "expected 5 items, got {:?}", ids(&items));
+        {
+            let v = items.lock().unwrap();
+            let mut seen: Vec<&String> = v.iter().map(|i| &i.id).collect();
+            seen.sort(); seen.dedup();
+            assert_eq!(seen.len(), 5, "duplicate ids");
+            assert!(v.iter().all(|i| i.icon_w == 2 && !i.icon_rgba.is_empty()));
+        }
+        // NewIcon signal -> refreshed icon_name.
+        assert!(wait(&items, 10, |v| v.iter().any(|i| i.tooltip_title == "T-emit" && i.icon_name.as_deref() == Some("icon-b"))),
+                "NewIcon not applied");
+        assert!(repaints.load(std::sync::atomic::Ordering::SeqCst) > 5, "repaint hook not firing");
+
+        // App exit removes the item (and its registration), restart re-adds it.
+        wk.kill().unwrap(); let _ = wk.wait();
+        assert!(wait(&items, 8, |v| !v.iter().any(|i| i.tooltip_title == "T-wk")), "item not removed");
+        let mut wk2 = spawn(&script, "wellknown", "wk");
+        assert!(wait(&items, 10, |v| v.iter().any(|i| i.tooltip_title == "T-wk")), "restart not re-added");
+
+        for c in [&mut pre, &mut path, &mut late, &mut emit, &mut wk2] { let _ = c.kill(); }
     }
 }
