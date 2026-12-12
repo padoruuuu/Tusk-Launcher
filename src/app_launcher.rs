@@ -910,15 +910,7 @@ fn launch_app(
 
     let (cmd, dir_ref) = match options {
         Some(opts) => {
-            let command = match &opts.custom_command {
-                Some(c) if c.trim() == "%command%"     => exec_cmd.to_string(),
-                Some(c) if c.contains("%command%")     => c.replace("%command%", exec_cmd),
-                Some(c) => {
-                    let ct = c.trim();
-                    if !ct.contains(' ') { c.to_string() } else { format!("{} {}", c, exec_cmd) }
-                }
-                None => exec_cmd.to_string(),
-            };
+            let command = compose_command(opts.custom_command.as_deref(), exec_cmd);
             let dir = opts.working_directory.as_deref()
                 .or(desktop_dir.as_deref())
                 .unwrap_or_else(|| home_dir.to_str().unwrap_or(""));
@@ -970,6 +962,20 @@ fn launch_app(
             Err(std::io::Error::new(std::io::ErrorKind::Other, "Custom command fallback not available"))
         })
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+}
+
+/// Combine the user's launch options with the app's own command.
+/// `%command%` is substituted; a leading `-flag` is appended to the app's
+/// arguments; other text is a wrapper placed before it (a lone word replaces it).
+fn compose_command(custom: Option<&str>, exec_cmd: &str) -> String {
+    match custom {
+        None => exec_cmd.to_string(),
+        Some(c) if c.trim() == "%command%" => exec_cmd.to_string(),
+        Some(c) if c.contains("%command%") => c.replace("%command%", exec_cmd),
+        Some(c) if c.trim_start().starts_with('-') => format!("{} {}", exec_cmd, c.trim()),
+        Some(c) if !c.trim().contains(' ') => c.to_string(),
+        Some(c) => format!("{} {}", c, exec_cmd),
+    }
 }
 
 fn parse_launch_options_input(input: &str, _original_command: Option<String>) -> AppLaunchOptions {
@@ -1224,6 +1230,16 @@ mod desktop_entry_tests {
         let e = parse("[Desktop Entry]\nType=Application\nName=My App\nPath=/tmp\nExec=\"/opt/My App/run.sh\" --flag %U\n[Desktop Action x]\nExec=other\n").unwrap();
         assert_eq!(e.exec, "'/opt/My App/run.sh' --flag");
         assert_eq!(e.work_dir.as_deref(), Some("/tmp"));
+    }
+
+    #[test]
+    fn launch_option_composition() {
+        use super::compose_command as c;
+        assert_eq!(c(Some("--ozone-platform=wayland"), "/usr/bin/discord"), "/usr/bin/discord --ozone-platform=wayland");
+        assert_eq!(c(Some("--a --b"), "app"), "app --a --b");
+        assert_eq!(c(Some("gamemoderun %command% -x"), "app"), "gamemoderun app -x");
+        assert_eq!(c(Some("mangohud ./run"), "app"), "mangohud ./run app");
+        assert_eq!(c(None, "app"), "app");
     }
 
     #[test]
