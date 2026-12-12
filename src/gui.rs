@@ -373,6 +373,9 @@ impl Ui {
     }
 
     fn draw_search(&mut self, cv: &mut Canvas, r: Rect) {
+        // The bar hugs its text line (like a text field), not the full section.
+        let lh = self.lh(self.font_size("search-bar", 13.0));
+        let r = Rect::new(r.x, r.y, r.w, r.h.min(lh + 6.0));
         let hov = self.hovering(r);
         self.button_bg(cv, "search-bar", r, hov);
         self.add_hit(r, Hit::Search);
@@ -409,7 +412,7 @@ impl Ui {
 
         let fsize = self.font_size("app-button", 13.0);
         let line  = self.lh(fsize);
-        let mut row_h = line + 2.0;
+        let mut row_h = line + 5.0;
         if self.config.show_settings_button { row_h = row_h.max(self.layout.settings_h); }
         if self.config.enable_icons         { row_h = row_h.max(self.layout.icon_h); }
 
@@ -431,10 +434,18 @@ impl Ui {
                             let w = self.tw("⚙", gsize);
                             self.text(cv, "⚙", cx - w * 0.5, cy, gsize, color);
                         } else {
-                            // Font has no gear glyph: draw a ring with a hub.
-                            let d = gsize * 0.7;
-                            cv.stroke_rrect(Rect::new(cx - d * 0.5, cy - d * 0.5, d, d), d * 0.5, 1.6, color);
-                            cv.fill_circle(cx, cy, d * 0.14, color);
+                            // Font has no gear glyph: draw a toothed ring.
+                            let d = gsize * 0.62;
+                            cv.stroke_rrect(Rect::new(cx - d * 0.5, cy - d * 0.5, d, d), d * 0.5, d * 0.2, color);
+                            for k in 0..8 {
+                                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                                let (ux, uy) = (a.cos(), a.sin());
+                                let (px, py) = (-uy, ux);
+                                let (r0, r1, hw) = (d * 0.42, d * 0.68, d * 0.11);
+                                let p = |r: f32, w: f32| (cx + ux * r + px * w, cy + uy * r + py * w);
+                                cv.fill_tri([p(r0, -hw), p(r0, hw), p(r1, hw)], color);
+                                cv.fill_tri([p(r0, -hw), p(r1, hw), p(r1, -hw)], color);
+                            }
                         }
                         self.add_hit(slot, Hit::Gear(i));
                     }
@@ -471,7 +482,7 @@ impl Ui {
 
         // Background hugs the text unless it overflows.
         let bg_w = if overflow { cell.w } else { (full + PADX * 2.0).min(cell.w) };
-        let bg = Rect::new(cell.x, cell.cy() - (line + 2.0) * 0.5, bg_w, line + 2.0);
+        let bg = Rect::new(cell.x, cell.cy() - (line + 5.0) * 0.5, bg_w, line + 5.0);
         self.button_bg(cv, "app-button", bg, hov);
 
         if overflow && hov {
@@ -515,15 +526,17 @@ impl Ui {
     fn draw_power(&mut self, cv: &mut Canvas, r: Rect) {
         const LABELS: [&str; 3] = ["Power", "Restart", "Logout"];
         let size = self.font_size("power-button", 13.0);
-        let gap  = 4.0;
-        let bw   = (r.w - gap * 2.0) / 3.0;
+        let bh   = (self.lh(size) + 5.0).min(r.h);
+        let total: f32 = LABELS.iter().map(|l| self.tw(l, size) + 12.0).sum::<f32>() + 16.0;
+        let mut x = r.x + ((r.w - total) * 0.5).max(0.0);
         for (i, label) in LABELS.iter().enumerate() {
-            let b = Rect::new(r.x + i as f32 * (bw + gap), r.y, bw, r.h);
+            let w = self.tw(label, size);
+            let b = Rect::new(x, r.cy() - bh * 0.5, w + 12.0, bh);
+            x += b.w + 8.0;
             let hov = self.hovering(b);
             self.button_bg(cv, "power-button", b, hov);
             let tc = self.color("power-button", hov, Rgba::WHITE);
-            let w = self.tw(label, size);
-            self.text(cv, label, b.cx() - w * 0.5, b.cy(), size, tc);
+            self.text(cv, label, b.x + 6.0, b.cy(), size, tc);
             self.add_hit(b, Hit::Power(i as u8));
         }
     }

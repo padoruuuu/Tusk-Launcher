@@ -109,6 +109,7 @@ pub fn run(app: Box<dyn AppInterface>, theme: Arc<Theme>) -> Result<(), Box<dyn 
     let surface = compositor.create_surface(&qh);
     let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("tusk-launcher"), None);
     layer.set_anchor(Anchor::empty());                       // centred on the output
+    layer.set_exclusive_zone(-1);                            // ignore panels/bars: centre on the whole output
     layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
     layer.set_size(surf.0, surf.1);
     layer.commit();                                          // initial commit → compositor sends configure
